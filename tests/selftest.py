@@ -750,7 +750,7 @@ async def _test_conversation_service() -> None:
     check("C19 历史两条（user+bot）", [m["role"] for m in result["messages"]] == ["user", "assistant"], str(result["messages"]))
     bot_msg = result["messages"][1]
     check("C20 bot 文本/reasoning/usage", bot_msg["text"] == "这是一张图" and bot_msg["reasoning"] == {"content": "想了想"} and bot_msg["usage"] == {"output": 5, "total": 10}, str(bot_msg))
-    check("C20-1 bot stats 映射（常驻统计栏恢复源）", bot_msg.get("stats") == {"cache_rate": 0.4, "context_tokens": 0, "max_context_tokens": None, "input_cached": 2, "input_other": 3, "output": 5}, str(bot_msg.get("stats")))
+    check("C20-1 bot stats 映射（常驻统计栏恢复源）", bot_msg.get("stats") == {"cache_rate": 0.2, "context_tokens": 0, "max_context_tokens": None, "input_cached": 2, "input_other": 3, "output": 5}, str(bot_msg.get("stats")))
     check("C21 bot tools 映射", bot_msg["tools"][0]["name"] == "get_weather" and bot_msg["tools"][0]["result"] == "晴", str(bot_msg.get("tools")))
     user_msg = result["messages"][0]
     check("C22 user 附件索引反查", [a["file_id"] for a in user_msg.get("attachments") or []] == ["f_img1"], str(user_msg.get("attachments")))
@@ -879,8 +879,8 @@ async def _test_chat_happy_path() -> None:
     )
     stats_evt = entry["buffer"][5]["data"]
     check(
-        "D1-32 stats 事件字段（cache_rate/context_tokens/max=None）",
-        stats_evt == {"seq": stats_evt["seq"], "cache_rate": 0.4, "context_tokens": 10, "max_context_tokens": None, "input_cached": 2, "input_other": 3, "output": 5},
+        "D1-32 stats 事件字段（cache_rate 累计口径含输出/context_tokens/max=None）",
+        stats_evt == {"seq": stats_evt["seq"], "cache_rate": 0.2, "context_tokens": 10, "max_context_tokens": None, "input_cached": 2, "input_other": 3, "output": 5},
         str(stats_evt),
     )
     done = entry["buffer"][6]["data"]
@@ -1353,10 +1353,10 @@ def test_attachment_unit() -> None:
         and pipeline_bridge._split_media_payload("image", "[IMAGE]../evil.png") == ("evil.png", None),
     )
     check(
-        "H1-7 stats_from_agent_stats（cache_rate/字段/max=None）",
+        "H1-7 stats_from_agent_stats（cache_rate=缓存/总含输出/字段/max=None）",
         pipeline_bridge.stats_from_agent_stats(
             {"token_usage": {"input_other": 3, "input_cached": 1, "output": 5}, "current_context_tokens": 42}
-        ) == {"cache_rate": 0.25, "context_tokens": 42, "max_context_tokens": None, "input_cached": 1, "input_other": 3, "output": 5}
+        ) == {"cache_rate": 1 / 9, "context_tokens": 42, "max_context_tokens": None, "input_cached": 1, "input_other": 3, "output": 5}
         and pipeline_bridge.stats_from_agent_stats(None) == {"cache_rate": None, "context_tokens": 0, "max_context_tokens": None, "input_cached": 0, "input_other": 0, "output": 0}
         and pipeline_bridge.stats_from_agent_stats({"token_usage": "bad", "current_context_tokens": "9"})["cache_rate"] is None
         and pipeline_bridge.stats_from_agent_stats({"token_usage": {}})["context_tokens"] == 0,

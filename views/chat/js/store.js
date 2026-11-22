@@ -13,6 +13,10 @@
  * - 上下文统计（stats 事件）按 cid 保留至该会话下次生成（终态不清理）；
  *   历史页1加载/降级轮询落定时用最后一条带 stats 的 assistant 消息恢复，
  *   内存已有 live 值时不覆盖——统计栏常驻（无数据由 composer 渲染 "--" 占位）。
+ *   缓存命中率为会话累计口径（v0.4.3）：cache_rate = Σ缓存 / Σ(缓存+未命中+
+ *   输出)，来源 = 已加载消息的 stats 原始计数 + 流中生成 live 帧（statsByCid
+ *   __live 标记：帧到 true / 终态复位 false，落地计数随 message.stats 走，
+ *   同一份计数不双计）；旧历史行无 stats 不参与累计。
  * - 通知采用 topic 批处理（微任务合并），组件按 topic 粒度重渲染；
  *   增量渲染合并 DOM 写入（text_delta 只增改流式消息的文本节点）。
  *
@@ -109,6 +113,7 @@ function normalizeMessage(raw) {
  * @property {boolean} textActive 正文流式进行中（打字光标依据）
  * @property {any[]} tools
  * @property {any[]} attachments 流中收到的附件元数据（media 事件；渲染代理消费 streamView.attachments）
+ * @property {any|null} statsLast 最后一条 stats 帧原始载荷（本轮生成累计 token 计数，终态随消息落地；无帧则 null）
  * @property {{message: string, fatal: boolean, code?: string}|null} lastNonFatalError
  * @property {boolean} failed 生成失败标记（model_not_multimodal 等）
  */
@@ -320,6 +325,12 @@ export function createStore({ api, transport, t }) {
         total: Number(terminalData.usage.total ?? 0),
       };
     }
+    // 本轮生成的累计 token 计数随消息落地（累计统计栏的聚合来源之一；落地后
+    // statsByCid __live 复位，同一份计数不再进流中聚合——不双计）。stopped/
+    // error 也照落：已收到的帧是已发生的消耗；后端历史行落库与否刷新后自愈。
+    if (stream.statsLast && typeof stream.statsLast === "object") {
+      message.stats = { ...stream.statsLast };
+    }
     if (terminalType === "stopped") message.stopped = true;
     if (terminalType === "error") {
       message.error = terminalData?.message
@@ -403,9 +414,13 @@ export function createStore({ api, transport, t }) {
         break;
       }
       case "stats": {
-        // 上下文统计（契约 SSE stats 事件）：按 cid 写入并保留到下次生成（终态不清理）
+        // 上下文统计（契约 SSE stats 事件）：按 cid 写入并保留到下次生成（终态
+        // 不清理）；原始计数另存 stream.statsLast（终态随消息落地），并打
+        // __live 标记供累计聚合区分「流中帧（计入）」与「落地/恢复快照（不计
+        // 入，计数随 message.stats 走）」——同一份计数不双计
         const payload = data && typeof data === "object" ? data : {};
-        statsByCid.set(stream.cid, { ...(statsByCid.get(stream.cid) ?? {}), ...payload });
+        stream.statsLast = { ...payload };
+        statsByCid.set(stream.cid, { ...(statsByCid.get(stream.cid) ?? {}), ...payload, __live: true });
         emit("stream");
         break;
       }
@@ -434,6 +449,9 @@ export function createStore({ api, transport, t }) {
     if (!stream) return;
     clearActiveGen(stream.cid);
     streamsByGen.delete(genId);
+    // statsByCid 保留终帧供上下文栏显示（终态不清理），但 __live 复位：本轮
+    // 计数已随 message.stats 落地，累计聚合改从消息走（防双计）
+    markStatsLive(stream.cid, false);
     const message = streamToMessage(stream, terminalType, terminalData);
     const history = ensureHistory(stream.cid);
     // 替换本地占位：移除此前插入的流式占位（若有），追加正式消息
@@ -454,6 +472,9 @@ export function createStore({ api, transport, t }) {
     if (!stream) return null;
     const { cid } = stream;
     clearActiveGen(cid);
+    // 流丢失（exhausted/gone）无终态落地：__live 同样复位，累计聚合退回
+    // 消息计数（本轮消耗是否落库由刷新后历史行裁决）
+    markStatsLive(cid, false);
     streamsByGen.delete(genId);
     const history = ensureHistory(cid);
     history.messages = history.messages.filter((item) => item.id !== `stream:${genId}`);
@@ -564,12 +585,54 @@ export function createStore({ api, transport, t }) {
     return entry;
   }
 
+  /** statsByCid live 标记复位（帧到 true / 终态·流丢失 false；无快照则无操作）。
+   *  @param {string} cid @param {boolean} live */
+  function markStatsLive(cid, live) {
+    const snapshot = statsByCid.get(cid);
+    if (!snapshot || typeof snapshot !== "object") return;
+    if (Boolean(snapshot.__live) === live) return;
+    statsByCid.set(cid, { ...snapshot, __live: live });
+  }
+
+  /**
+   * 累计统计栏聚合（v0.4.3 口径）：cache_rate = Σ缓存 / Σ(缓存+未命中+输出)。
+   * Σ 来源：当前会话已加载消息的 stats 原始计数（bot 行各携带本轮生成的累计
+   * token——宿主 AgentStats.token_usage 为 run 内累加值）+ 流中生成的 live 帧
+   * （消息尚未落地；落地后 __live 复位不双计）。仅覆盖已加载历史页：更早页
+   * 未翻到时不参与累计（其消耗占比小，刷新只载页1——口径为「已加载消息累计」）。
+   * 全零/无 stats（provider 未上报缓存、非 LLM 回复、新会话）→ rate null，
+   * composer 渲染「--」。
+   * @param {string|null} cid @returns {{cached: number, other: number, output: number, rate: number|null}}
+   */
+  function cacheAggregateOf(cid) {
+    const history = cid ? histories.get(cid) : null;
+    let cached = 0;
+    let other = 0;
+    let output = 0;
+    for (const message of history?.messages ?? []) {
+      const stats = message?.stats;
+      if (!stats || typeof stats !== "object") continue;
+      cached += Number(stats.input_cached) || 0;
+      other += Number(stats.input_other) || 0;
+      output += Number(stats.output) || 0;
+    }
+    const live = cid ? statsByCid.get(cid) : null;
+    if (live && live.__live) {
+      cached += Number(live.input_cached) || 0;
+      other += Number(live.input_other) || 0;
+      output += Number(live.output) || 0;
+    }
+    const total = cached + other + output;
+    return { cached, other, output, rate: total > 0 ? cached / total : null };
+  }
+
   /**
    * 统计栏常驻恢复：取 messages 中最后一条带 stats 的 assistant 消息写入
    * statsByCid（后端自 v0.4.2 起在历史 bot 行附带最近一次 stats）。
    * 默认仅在内存尚无该会话统计时写入——切会话/刷新时保留流中已到的较新
    * live 值；降级轮询路径传 force（该模式无 SSE，seeding 是唯一写入方），
-   * 每次落定后都能刷新到最新统计。无可恢复项时不动既有值。
+   * 每次落定后都能刷新到最新统计。无可恢复项时不动既有值。恢复快照恒为
+   * 非 live（__live:false），不进累计聚合（计数已随各消息 stats 存在）。
    * @param {string} cid
    * @param {Array<any>} messages
    * @param {{force?: boolean}} [options]
@@ -579,7 +642,7 @@ export function createStore({ api, transport, t }) {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const stats = messages[i]?.stats;
       if (stats && typeof stats === "object") {
-        statsByCid.set(cid, { ...stats });
+        statsByCid.set(cid, { ...stats, __live: false });
         return;
       }
     }
@@ -646,6 +709,7 @@ export function createStore({ api, transport, t }) {
       textActive: false,
       tools: [],
       attachments: [],
+      statsLast: null,
       lastNonFatalError: null,
       failed: false,
     });
@@ -890,6 +954,7 @@ export function createStore({ api, transport, t }) {
         textActive: false,
         tools: [],
         attachments: [],
+        statsLast: null,
         lastNonFatalError: null,
         failed: false,
       });
@@ -1129,7 +1194,16 @@ export function createStore({ api, transport, t }) {
     queueMessage,
     removeQueued,
     queuedOf,
-    statsOf: (cid) => (cid ? statsByCid.get(cid) ?? null : null),
+    // 统计栏载荷（累计口径）：cache_rate 为会话累计聚合（cacheAggregateOf），
+    // context_tokens/max 仍取最近快照（statsByCid，上下文是「当前值」非累计）
+    statsBarOf: (cid) => {
+      const snapshot = cid ? statsByCid.get(cid) ?? null : null;
+      return {
+        cache_rate: cacheAggregateOf(cid).rate,
+        context_tokens: snapshot?.context_tokens ?? null,
+        max_context_tokens: snapshot?.max_context_tokens ?? null,
+      };
+    },
     ping,
     setConn,
     currentHistory,

@@ -9,8 +9,9 @@
  * - 合并按钮（T1 多轮防抖合并发送）：busy 生成中把当前输入并入该会话的合并
  *   队列（store.queueMessage）；发送时把队列各项 + 当前输入拼成一条消息一次发出
  *   （sendMessage 签名不变，合并发生在 composer 组装层），成功后清空队列。
- * - 统计栏（T4）：composer-inner 顶部 stats-bar，按 store.statsOf(当前 cid)
- *   渲染缓存命中率与上下文用量（stats 事件 / 历史恢复驱动；常驻栏位，
+ * - 统计栏（T4）：composer-inner 顶部 stats-bar，按 store.statsBarOf(当前 cid)
+ *   渲染缓存命中率（累计口径：Σ缓存 / Σ(缓存+未命中+输出)，v0.4.3 起聚合在
+ *   store）与上下文用量（stats 事件 / 历史恢复驱动；常驻栏位，
  *   无数据以 "--" 占位，不再空态隐藏）。
  * - 附件：附件按钮 / 拖拽 / Ctrl+V 直接粘贴（W5）→ image/text 白名单过滤 →
  *   图片 canvas 压缩长边≤2048 再 upload（toBlob 异步完成后再提交 FormData）→
@@ -120,7 +121,8 @@ export function createComposer({ root, store, api, t }) {
   const pending = new Map();
   const previewBar = el("div", { class: "attach-preview", "aria-label": "attachments" });
 
-  // 统计栏（T4）：stats 事件驱动，按当前会话渲染缓存命中率/上下文用量；常驻，无数据 "--" 占位
+  // 统计栏（T4）：stats 事件驱动，按当前会话渲染缓存命中率/上下文用量；
+  // 命中率为累计口径（store.statsBarOf 聚合，v0.4.3）；常驻，无数据 "--" 占位
   const statsBar = el("div", { class: "stats-bar" });
 
   function refreshPreviewBar() {
@@ -650,14 +652,15 @@ export function createComposer({ root, store, api, t }) {
   }
 
   /** 按当前会话渲染统计栏（stats 事件 / 会话切换驱动）。常驻栏位：两项恒在，
-   *  无数据（新会话/agent_stats 缺省/cache_rate=null）时以 "--" 占位。 */
+   *  无数据（新会话/无 stats 行/累计分母 0）时以 "--" 占位。缓存命中率为
+   *  会话累计口径（Σ缓存 / Σ(缓存+未命中+输出)，聚合在 store.statsBarOf）。 */
   function renderStats() {
     const cid = store.state.currentCid;
-    const stats = cid ? store.statsOf(cid) : null;
+    const stats = cid ? store.statsBarOf(cid) : null;
     const valid = stats !== null && typeof stats === "object";
     statsBar.replaceChildren();
-    // 缓存命中率：cache_rate null/缺省/非数值 → "--"（分母 0 = provider 未上报缓存；
-    // Number(null) 会塌成 0，必须先判空）
+    // 缓存命中率：null/缺省/非数值 → "--"（累计分母 0 = 会话无任何带 stats 行；
+    // provider 未上报缓存命中时为 0%。Number(null) 会塌成 0，必须先判空）
     const rawCache = valid ? stats.cache_rate : null;
     const cacheRate = (rawCache === null || rawCache === undefined) ? NaN : Number(rawCache);
     const pct = Number.isFinite(cacheRate) ? `${Math.round(cacheRate * 100)}%` : "--";

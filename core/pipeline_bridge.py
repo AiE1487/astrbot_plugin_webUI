@@ -498,8 +498,12 @@ def usage_from_agent_stats(agent_stats: dict | None) -> dict:
 def stats_from_agent_stats(agent_stats: dict | None) -> dict:
     """agent_stats（AgentStats.to_dict()）-> 契约 stats 统计事件载荷。
 
-    ``cache_rate = input_cached / (input_cached + input_other)``（分母 0 ->
-    None，前端显示「不适用」）；``context_tokens`` = AgentStats.
+    ``cache_rate = input_cached / (input_cached + input_other + output)``（缓存
+    tokens / 总 tokens 含输出；分母 0 -> None，前端显示「不适用」——对齐
+    TokenUsage.total 实源）。帧内 cache_rate 仅是本轮生成的瞬时值：前端统计栏
+    按会话内各消息 stats 原始计数累计聚合（store.js cacheAggregateOf），
+    消费该字段做展示的路径不再存在，保留字段仅为契约兼容。
+    ``context_tokens`` = AgentStats.
     current_context_tokens（最近一次 LLM 请求的输入 token 数，response.py:23
     实源）；``max_context_tokens`` 恒 ``None``：宿主 provider 配置确有
     ``max_context_tokens`` 字段（tool_loop_agent_runner.py:252 经
@@ -512,7 +516,7 @@ def stats_from_agent_stats(agent_stats: dict | None) -> dict:
     token_usage = token_usage if isinstance(token_usage, dict) else {}
     input_cached = _to_int(token_usage.get("input_cached"))
     input_other = _to_int(token_usage.get("input_other"))
-    denominator = input_cached + input_other
+    denominator = input_cached + input_other + _to_int(token_usage.get("output"))
     return {
         "cache_rate": (input_cached / denominator) if denominator else None,
         "context_tokens": _to_int(stats.get("current_context_tokens")),
