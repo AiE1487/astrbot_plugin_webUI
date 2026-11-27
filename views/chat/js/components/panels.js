@@ -9,17 +9,21 @@ import { el, icon } from "../icons.js";
 
 /**
  * 创建一个工具面板实例；调用 update(tool) 原位刷新（增量渲染，避免整列表重建）。
- * 默认折叠（T8）：RUNNING/DONE 状态在头部已可见，参数/结果由用户手动展开查看；
- * 手动开合状态全程保留，update() 不再改写开合。
+ * 开合规则（v0.5.0 条目2）：live 流式面板未手动干预时按 phase 感知——执行中
+ * 自动展开（实时查看参数）、结果回填后自动收起；历史/终态消息恒为初始折叠
+ *（done 落定后默认全部折叠），用户点过头部（manualToggled）后 update() 不再
+ * 改写开合，手动展开全程尊重。
  * @param {(key: string, fallback?: string) => string} t
+ * @param {{live?: boolean}} [options] live=true 仅流式生成中的面板（phase 感知自动开合）
  */
-export function createToolPanel(t) {
+export function createToolPanel(t, { live = false } = {}) {
   const root = el("div", { class: "tool-panel" });
   const head = el("button", { class: "tp-head", type: "button" });
   const body = el("div", { class: "tp-body" });
   root.append(head, body);
 
   let isOpen = false;
+  let manualToggled = false;
 
   function applyOpen() {
     root.classList.toggle("is-open", isOpen);
@@ -27,6 +31,7 @@ export function createToolPanel(t) {
 
   head.addEventListener("click", () => {
     isOpen = !isOpen;
+    manualToggled = true;
     applyOpen();
   });
 
@@ -72,10 +77,91 @@ export function createToolPanel(t) {
       );
     }
     body.replaceChildren(...children);
+    // phase 感知开合（v0.5.0 条目2）：仅 live 面板自动开合且未被手动干预；
+    // 历史/终态渲染（live=false）保持初始折叠，done 落定后全部折叠
+    if (live && !manualToggled) isOpen = tool.phase === "running";
     applyOpen();
   }
 
   return { root, update };
+}
+
+/* ══ 工具调用组（v0.5.0 条目2 组级折叠） ═══════════════ */
+
+/**
+ * 把一条消息的全部工具调用收进一个可折叠组（组级折叠，v0.5.0 条目2 语义修正）：
+ * 折叠时整组只显示一行组头（TOOL_CALLS · 工具调用 · N），不再逐条罗列各调用的
+ * 头部行；展开后内部仍是各工具面板（参数/结果详情各自可折叠，phase 感知逻辑
+ * 不变）。开合规则与思考区一致：open 为初始态（终态/历史默认 false=整组折叠，
+ * 流式默认展开看执行过程）；用户点组头经 onToggle 上报（message.js 持久到
+ * toolGroupToggled，跨重建尊重手动选择）；流式期间 autoOpen() 在首个工具到达时
+ * 展开整组，用户手动收起后不再自动改写。
+ * @param {(key: string, fallback?: string) => string} t
+ * @param {{count?: number, open?: boolean, onToggle?: (open: boolean) => void}} [options]
+ */
+export function createToolGroup(t, { count = 0, open = false, onToggle } = {}) {
+  const root = el("div", { class: "tool-group" });
+  const head = el("button", { class: "tg-head", type: "button" });
+  const body = el("div", { class: "tg-body" });
+  root.append(head, body);
+
+  let isOpen = Boolean(open);
+  let manualToggled = false;
+  let n = count;
+
+  function applyOpen() {
+    root.classList.toggle("is-open", isOpen);
+  }
+
+  head.addEventListener("click", () => {
+    isOpen = !isOpen;
+    manualToggled = true;
+    applyOpen();
+    onToggle?.(isOpen);
+  });
+
+  function renderHead() {
+    head.replaceChildren(
+      icon("tool", { size: 13 }),
+      el("span", { class: "tg-title", text: t("tools.groupTitle", "TOOL_CALLS · 工具调用") }),
+      el("span", { class: "tg-state", text: n > 0 ? `· ${n}` : "" }),
+      icon("chevronDown", { size: 13, className: "tg-chevron" }),
+    );
+  }
+
+  /** 更新计数并同步空组可见性（无工具时整组隐藏，首个工具到达时切回）。 */
+  function setCount(next) {
+    n = next;
+    renderHead();
+    root.style.display = n > 0 ? "" : "none";
+  }
+
+  /** 流式首个工具到达时展开整组；用户手动收起（manualToggled）后不再自动改写。 */
+  function autoOpen() {
+    if (manualToggled || isOpen) return;
+    isOpen = true;
+    applyOpen();
+  }
+
+  function appendPanel(node) {
+    body.appendChild(node);
+  }
+
+  renderHead();
+  applyOpen();
+  setCount(n);
+  return { root, body, setCount, autoOpen, appendPanel };
+}
+
+/**
+ * 字节数 → 可读尺寸（非法输入返回 ""）。灯箱文件卡与消息附件卡共用。
+ * @param {number} size
+ */
+export function formatSize(size) {
+  if (!Number.isFinite(size) || size < 0) return "";
+  if (size < 1024) return `${size}B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)}MB`;
 }
 
 /** @param {any} value */
@@ -139,9 +225,26 @@ export function confirmDialog(options) {
 
 /* ══ 灯箱（页内，禁止 window.open；M3 ④） ══════════════ */
 
+/** 附件 kind → 灯箱图标（v0.5.0 条目1；未知 kind 回退文件图标）。 */
+function kindIcon(kind) {
+  if (kind === "image") return "image";
+  if (kind === "record") return "record";
+  if (kind === "video") return "video";
+  return "fileText";
+}
+
+/** 文件卡信息行：mime + 可读尺寸（都缺失时占位「—」）。 */
+function fileMetaLine(meta) {
+  const mime = String(meta.mime ?? "").trim();
+  const size = formatSize(Number(meta.size ?? 0));
+  const parts = [mime, size].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : "—";
+}
+
 /**
  * @param {{
- *   meta: {file_id: string, name?: string, preview?: string, kind?: string},
+ *   meta: {file_id: string, name?: string, preview?: string, kind?: string,
+ *          mime?: string, size?: number|string},
  *   api: {downloadFile: Function, mediaUrl: Function},
  *   t: (key: string, fallback?: string) => string,
  *   canFetchOriginal: boolean,
@@ -152,11 +255,16 @@ export function openLightbox({ meta, api, t, canFetchOriginal }) {
     ? api.mediaUrl(meta.file_id)
     : "";
 
+  // v0.5.0 条目1：按附件 kind 分支渲染——图片保持图片预览 +「下载原图」；
+  // 非图片（file/record/video/text 及未知 kind 兜底）显示文件卡（对应图标 +
+  // 文件名 + mime/大小信息行）+「下载文件」，不再一律按图片 <img> 处理
+  //（bot 发送的非图片文件此前点开是破图占位的图片式页面）。
   let body;
-  if (meta.kind === "text") {
-    // 契约：text 附件 preview 是内容摘要（非图片 src），灯箱以文本块呈现
-    body = el("pre", { class: "lb-text", text: meta.preview || "" });
-  } else {
+  let downloadKey = "lightbox.downloadFile";
+  let downloadFallback = "下载文件";
+  if (meta.kind === "image") {
+    downloadKey = "lightbox.download";
+    downloadFallback = "下载原图";
     const img = el("img", { src: meta.preview || "", alt: meta.name || "image" });
     // 缩略/原图皆不可用（如无 PIL 环境 preview 缺省）：占位图标而非破图。
     // 有原图时以原图裁决：preview 失败先等原图换入，原图也失败才回退；
@@ -181,11 +289,27 @@ export function openLightbox({ meta, api, t, canFetchOriginal }) {
       full.src = originalUrl;
     }
     body = img;
+  } else {
+    // 非图片文件卡（契约：file/record/video 帧 preview=None，preview 不作 src 用）
+    const parts = [
+      el("div", { class: "lb-file" },
+        el("span", { class: "lb-file-icon" }, icon(kindIcon(meta.kind), { size: 34 })),
+        el("span", { class: "lb-file-info" },
+          el("span", { class: "lb-file-name", text: meta.name || "file" }),
+          el("span", { class: "lb-file-meta", text: fileMetaLine(meta) }),
+        ),
+      ),
+    ];
+    // 契约：text 附件 preview 是内容摘要（非图片 src）——文件卡下方保留摘要
+    if (meta.kind === "text" && meta.preview) {
+      parts.push(el("pre", { class: "lb-text", text: meta.preview }));
+    }
+    body = el("div", { class: "lb-file-wrap" }, ...parts);
   }
 
   const downloadButton = el("button", { class: "btn-secondary", type: "button" },
     icon("download", { size: 13 }),
-    ` ${t("lightbox.download", "下载原图")}`);
+    ` ${t(downloadKey, downloadFallback)}`);
   downloadButton.addEventListener("click", () => {
     try {
       api.downloadFile(meta.file_id, meta.name || undefined);
@@ -209,7 +333,13 @@ export function openLightbox({ meta, api, t, canFetchOriginal }) {
       onclick: () => close(),
     }, icon("close", { size: 16 })),
     el("div", { class: "lb-img-wrap" }, body),
-    el("div", { class: "lb-note", text: originalUrl ? "" : t("lightbox.previewOnly", "内嵌模式受沙箱限制，仅显示缩略预览") }),
+    // 仅图片分支且无原图直链时提示沙箱缩略限制；文件卡/文本块无预览链路，不提示
+    el("div", {
+      class: "lb-note",
+      text: meta.kind === "image" && !originalUrl
+        ? t("lightbox.previewOnly", "内嵌模式受沙箱限制，仅显示缩略预览")
+        : "",
+    }),
     el("div", { class: "lb-actions" }, downloadButton),
   );
 

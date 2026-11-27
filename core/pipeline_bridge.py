@@ -20,7 +20,11 @@
   plain+agent_stats -> stats 事件（缓存率/上下文 token）+ 暂存 usage；
   image/file/record/video 帧（宿主已落盘 ``data/attachments/``，宿主不注册
   db）-> 插件注册 db 附件 + 插件索引 + media 事件（契约 meta 实时上屏）；
-  end -> bot 历史落库后 done{message_id, usage}；
+  plain 无 chain_type 且**非流式** -> 分段边界：先 flush 上一段落库为独立 bot
+  行并 emit flush{message_id=m_行id}，再积累新帧（宿主分段回复 N 段 = N 行 +
+  N-1 个 flush 事件；末段保留到 end 落库，done.message_id 恒为真实历史行 id；
+  stats 双变量 last_agent_stats/pending_stats 分离，flush 只重置落库绑定）；
+  end -> 末段 bot 历史落库后 done{message_id, usage}；
 - LLM 错误语义（与官方 WebChat 一致）：provider 错误以 bot 文本透传，不再有
   插件侧 fatal error 事件；本模块只对**传输层异常**（空闲超时、排水循环崩溃）
   写 error 终态；
@@ -28,6 +32,13 @@
   不 stop_event：runner 保存部分历史、管道仍发 end 帧）；排水循环带
   **空闲超时兜底**（``IDLE_TIMEOUT_SECONDS`` 无任何载荷 -> error 终态并清理，
   防 end 帧异常缺失导致 single-flight 永久占用）；
+- 主动消息被动通道（v0.5.0 条目4）：``create_passive_watch(cid)`` 逐字镜像宿主
+  dashboard live_chat 的 ``ws_sub_`` 范式（request_id=``ws_sub_webui_<hex>``，
+  只用 get_or_create_back_queue/put/remove，不触 set_listener/clear_listener）；
+  适配器语义（webchat_adapter.py:86-134 实源）：空闲期主动消息投 watch 队列 +
+  兜底落库、生成中只投非 ws_sub_ 流队列（watch 收不到，与生成排水天然互不
+  干扰）、仅被动队列时投帧后仍兜底落库（历史持久化由宿主保证）；生成中主动
+  帧并入当前回复属宿主一致语义（message_id==gen_id），插件不硬造区分逻辑；
 - 级联删除对标宿主 chat_service.delete_session_internal（:1415-1463 实源）：
   平台历史删除**必须显式传超大 offset_sec**（宿主默认 86400 只删最近 24h）。
 
@@ -86,6 +97,13 @@ _MEDIA_FRAME_PREFIXES = {
 # 宿主把工具执行异常以 "error: " 前缀塞进 result 内容
 # （tool_loop_agent_runner.py:1414-1418 实源），据此做 result|error 互斥切分
 TOOL_ERROR_PREFIX = "error: "
+
+# 被动 watch 通道 request_id 前缀：**必须**以宿主约定前缀 ``ws_sub_`` 开头
+# （webchat_adapter.py:95-98 只把非 ws_sub_ 前缀视为流式队列；:125-132 仅纯
+# 被动队列存在时才兜底 _save_proactive_message 落库——自造其它前缀会吞掉落库，
+# 刷新后历史消失）。``ws_sub_webui_`` 在宿主前缀之上加了插件命名空间段，避免
+# 与 dashboard live_chat 的随机 ``ws_sub_<hex>`` 混淆（uuid4 碰撞概率为 0）。
+PASSIVE_WATCH_PREFIX = "ws_sub_webui_"
 
 
 class PipelineBridgeError(Exception):
@@ -423,6 +441,42 @@ def remove_back_queue(gen_id: str) -> None:
         logger.warning(f"[webui] remove_back_queue 失败 gen_id={gen_id}: {exc}")
 
 
+def create_passive_watch(cid: str) -> tuple[str, asyncio.Queue]:
+    """创建被动 watch 订阅队列（主动消息实时上屏通道，宿主 ws_sub_ 范式）。
+
+    镜像宿主 ``dashboard/services/live_chat_service.py:414-426``：
+    ``request_id = ws_sub_webui_<uuid4hex>``，``get_or_create_back_queue(
+    request_id, cid)``（首参名 request_id 按位置传参）——队列登记进
+    ``_conversation_back_requests[cid]``（webchat_queue_mgr.py:30-46）后适配器
+    即可按 cid 寻址投递。**不触碰 set_listener/clear_listener**（会顶掉
+    webchat 适配器全局唯一回调，webchat_queue_mgr.py:129-148）。
+
+    语义（webchat_adapter.py:86-134 实源）：
+    - 空闲期主动消息：投进本队列 + 兜底 ``_save_proactive_message`` 落库；
+    - 生成中（存在非 ws_sub_ 流队列）：主动帧只投流队列，本队列收不到帧；
+    - 仅被动队列存在：投帧后仍兜底落库（历史由宿主持久化，插件不补写）。
+
+    Returns:
+        ``(request_id, queue)``；宿主队列设施不可用抛 PipelineBridgeError。
+    """
+    request_id = f"{PASSIVE_WATCH_PREFIX}{uuid.uuid4().hex}"
+    queue = webchat_queue_mgr().get_or_create_back_queue(request_id, cid)
+    return request_id, queue
+
+
+def back_queue_exists(request_id: str) -> bool:
+    """back_queue 是否仍注册在宿主管理器（watch 消费循环的存活自检）。
+
+    级联删除 ``remove_queues(cid)`` 会把该 cid 名下全部 back_queue（含 watch
+    队列）摘除——消费循环经此探测到队列消失后自行退出，避免在孤儿队列对象上
+    永久挂起（宿主/桩的 ``back_queues`` 字典同名字段，防御性 getattr）。
+    """
+    try:
+        return request_id in getattr(webchat_queue_mgr(), "back_queues", {})
+    except PipelineBridgeError:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # 用户识别联动（provider_settings.identifier）
 # ---------------------------------------------------------------------------
@@ -582,7 +636,13 @@ async def consume_generation(
     mgr = webchat_queue_mgr()
     timeout = IDLE_TIMEOUT_SECONDS if idle_timeout is None else float(idle_timeout)
     accumulator = BotMessageAccumulator()
-    agent_stats: dict = {}
+    # stats 双变量（评审修正 A；对齐 dashboard chat_service.py:1144-1149/:1125）：
+    # last_agent_stats = 最近一次 agent_stats 帧（done.usage 数据源，flush 不重置，
+    # 对齐 dashboard run.agent_stats 语义）；pending_stats = 待落库绑定 stats
+    # （flush 落行后重置，对齐 dashboard pending_agent_stats 语义）。若 flush 把
+    # 两者一并清空且 end 前无新 stats 帧，done.usage 会全零。
+    last_agent_stats: dict = {}
+    pending_stats: dict = {}
     tool_started_at: dict[str, float] = {}
     try:
         while True:
@@ -614,12 +674,13 @@ async def consume_generation(
             chain_type = payload.get("chain_type")
 
             if chain_type == "agent_stats":
-                agent_stats = _parse_json_object(str(data)) or {}
+                last_agent_stats = _parse_json_object(str(data)) or {}
+                pending_stats = last_agent_stats
                 # 暂存 usage（done 事件使用）之外实时上屏统计（缓存率/上下文
                 # token）；坏 JSON/空 dict 不 emit——stats_from_agent_stats({})
                 # 是全零 stats，前端会渲染「上下文 0」（暂存逻辑不变，空 dict 照旧存储）
-                if agent_stats:
-                    emit("stats", stats_from_agent_stats(agent_stats))
+                if last_agent_stats:
+                    emit("stats", stats_from_agent_stats(last_agent_stats))
                 continue
 
             if frame_type == "plain":
@@ -664,6 +725,32 @@ async def consume_generation(
                     # 正文：streaming 增量；enable_streaming 回读宿主
                     # provider_settings.streaming_response，宿主关闭流式时非流式
                     # 整段帧走此分支（全文一次 text_delta）
+                    #
+                    # 分段落库（v0.5.0 条目7，评审修正 B「先 flush 再 accumulate」）：
+                    # 宿主分段回复（result_decorate 切块 + respond 逐段 send）在非
+                    # 流式模式下产生 N 个 plain(streaming=False, chain_type=None)
+                    # 帧 + 1 个 end 帧，本分支此前的「替换」语义会把历史正文覆盖到
+                    # 只剩末段。现改为：非流式正文帧到达时先把上一段（含工具段）
+                    # flush 落为独立 bot 行并 emit flush{message_id}（save 返回
+                    # None 时不得 emit），再积累新帧——N 段 = N 行历史 + N-1 个
+                    # flush 事件，末段保留到 end 落库，done.message_id 恒为真实
+                    # 历史行 id（随机兜底分支结构性不可达，与条目6 前端按
+                    # message_id 幂等合并精确衔接）。判据对齐 dashboard
+                    # chat_service.py:1203-1216（非流式 + chain_type 不属
+                    # tool_call/tool_call_result）——reasoning/tool_call/
+                    # tool_call_result 帧已由上方分支结构排除、不触发切段；flush
+                    # 只在有内容时落行（agent_stats 帧先于正文帧到达的真实时序下，
+                    # 不为空累积器造 stats-only 空行，stats 绑定顺延到首个有内容
+                    # 的行，避免拆行后 stats 双计）。
+                    if not streaming and accumulator.has_content():
+                        saved_row = await save_bot_history(
+                            context, cid, accumulator, pending_stats, llm_checkpoint_id
+                        )
+                        row_id = getattr(saved_row, "id", None) if saved_row is not None else None
+                        if row_id:
+                            emit("flush", {"message_id": f"m_{row_id}"})
+                            pending_stats = {}  # 仅重置落库绑定（last_agent_stats 保留供 done.usage）
+                        accumulator = BotMessageAccumulator()
                     accumulator.add_plain(text, chain_type=None, streaming=streaming)
                     if text:
                         emit("text_delta", {"delta": text})
@@ -682,11 +769,14 @@ async def consume_generation(
             elif frame_type == "actionrow" and isinstance(data, dict):
                 accumulator.add_part({"type": "actionrow", **data})  # 历史忠实（无 SSE 映射）
             elif frame_type == "end":
-                # 管道收尾（scheduler.py:96-100 event.send(None)）：bot 历史落库后 done
-                saved_row = await save_bot_history(context, cid, accumulator, agent_stats, llm_checkpoint_id)
+                # 管道收尾（scheduler.py:96-100 event.send(None)）：末段保留至此
+                # 落库（修正 B：非流式多段时 done.message_id = 真实末行 id），bot
+                # 历史落库后 done；usage 取 last_agent_stats（flush 不重置它，
+                # end 前无新 stats 帧也不会全零）
+                saved_row = await save_bot_history(context, cid, accumulator, pending_stats, llm_checkpoint_id)
                 row_id = getattr(saved_row, "id", None) if saved_row is not None else None
                 message_id = f"m_{row_id}" if row_id else f"m_{uuid.uuid4().hex}"
-                usage = usage_from_agent_stats(agent_stats)
+                usage = usage_from_agent_stats(last_agent_stats)
                 emit("done", {"message_id": message_id, "usage": usage})
                 return
             # 其余帧（complete/run_started/audio_chunk/follow_up_captured）：宿主

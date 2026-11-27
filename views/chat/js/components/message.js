@@ -16,21 +16,13 @@
 
 import { el, icon } from "../icons.js";
 import { renderMarkdown, placeCursorAtEnd } from "../markdown.js";
-import { createToolPanel, openLightbox, toast } from "./panels.js";
+import { createToolGroup, createToolPanel, formatSize, openLightbox, toast } from "./panels.js";
 
 /** @param {string} iso */
 function hhmm(iso) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-}
-
-/** @param {number} size */
-function formatSize(size) {
-  if (!Number.isFinite(size) || size < 0) return "";
-  if (size < 1024) return `${size}B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)}MB`;
 }
 
 /**
@@ -70,11 +62,17 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
   let pinned = true;
   /** @type {Map<string, boolean>} 用户手动开合的 reasoning（id → open） */
   const reasoningToggled = new Map();
-  /** @type {{genId: string, msgId: string, mdHost: HTMLElement, cursor: HTMLElement, latestText: string, reasoningWrap: HTMLElement, reasoningText: Text, reasoningCursor: HTMLElement, reasoningHeadState: HTMLElement, reasoningBlock: HTMLElement, reasoningBody: HTMLElement | null, attachmentsHolder: HTMLElement, attachmentIds: Set<string>, toolsHolder: HTMLElement, waitRow: HTMLElement, waitLabel: HTMLElement, panels: Map<string, {update: Function}>} | null} */
+  /** @type {Map<string, boolean>} 用户手动开合的工具组（msgId → open，跨重建尊重手动选择） */
+  const toolGroupToggled = new Map();
+  /** @type {Map<string, boolean>} 思考区「跟随最新输出」标志（id → follow；缺省=跟随）。
+   *  滚动监听维护：距底 <60px 恢复跟随、上翻即暂停（v0.5.0 条目3）——程序化
+   *  滚到底部同样触发监听自动回置跟随态，无需区分滚动来源。 */
+  const reasoningFollow = new Map();
+  /** @type {{genId: string, msgId: string, mdHost: HTMLElement, cursor: HTMLElement, latestText: string, reasoningWrap: HTMLElement, reasoningText: Text, reasoningCursor: HTMLElement, reasoningHeadState: HTMLElement, reasoningBlock: HTMLElement, reasoningBody: HTMLElement | null, attachmentsHolder: HTMLElement, attachmentIds: Set<string>, toolGroup: {root: HTMLElement, body: HTMLElement, setCount: Function, autoOpen: Function, appendPanel: Function} | null, waitRow: HTMLElement, waitLabel: HTMLElement, panels: Map<string, {update: Function}>} | null} */
   let streamingRefs = null;
   let loadMoreBusy = false;
 
-  const canFetchOriginal = transport.mode === "standalone" || transport.mode === "mock";
+  const canFetchOriginal = transport.mode === "standalone";
 
   /* ── 滚动与分页 ─────────────────────────────────────── */
 
@@ -212,6 +210,18 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
   }
 
   /**
+   * 思考体滚动监听（v0.5.0 条目3）：距底 <60px 置跟随、上翻即暂停。程序化
+   * 滚到底部同样触发本监听自动回置跟随态；回到底部后自动恢复跟随。
+   * @param {string} id @param {HTMLElement} body
+   */
+  function attachReasoningFollow(id, body) {
+    body.addEventListener("scroll", () => {
+      const dist = body.scrollHeight - body.scrollTop - body.clientHeight;
+      reasoningFollow.set(id, dist < 60);
+    }, { passive: true });
+  }
+
+  /**
    * 思考折叠区。
    * @param {{id: string, reasoning?: any, reasoningActive?: boolean, streaming?: boolean}} msg
    */
@@ -238,6 +248,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       chevron,
     );
     block.append(head, body);
+    attachReasoningFollow(msg.id, body);
 
     /** 按当前状态决定开合与文案。 */
     function syncReasoning() {
@@ -245,6 +256,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       const content = msg.reasoning?.content ?? "";
       reasoningText.textContent = content;
       reasoningCursor.style.display = active && msg.streaming ? "" : "none";
+      const wasOpen = block.classList.contains("is-open");
       let open;
       if (reasoningToggled.has(msg.id)) {
         open = /** @type {boolean} */ (reasoningToggled.get(msg.id));
@@ -258,10 +270,13 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
         ? t("msg.thinking", "THINKING · 思考中")
         : t("msg.reasoningDone", "已完成思考");
       block.style.display = content || active ? "" : "none";
-      // T4：流式期间展开（含用户手动点开）跟随最新输出滚到底部；仅距底 <40px
-      // 才滚（仿主滚动 pinned 思路），用户上翻阅读旧思考不被强制回弹
+      // T4/条目3：流式期间展开且「跟随」时滚到底部。跟随态由滚动监听维护
+      //（程序化滚底后自动回置 true；用户上翻 ≥60px 暂停抢滚动、回到底部自动
+      // 恢复）；收→开的瞬间强制滚底一次以建立初始跟随态——此前的「距底
+      // <40px」护栏在合帧/重放爆发（单帧跳增超 40px）下永远无法建立，
+      // 面板会永久停在开头
       if (msg.streaming && open && Boolean(content)
-        && body.scrollHeight - body.scrollTop - body.clientHeight < 40) {
+        && (reasoningFollow.get(msg.id) !== false || !wasOpen)) {
         body.scrollTop = body.scrollHeight;
       }
     }
@@ -363,18 +378,37 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       card.appendChild(attachmentsHolder);
     }
 
-    // 工具面板（历史与流式共用；M3 ⑤ 分页 prepend 同样渲染 tools）
+    // 工具调用组（v0.5.0 条目2 组级折叠）：整条消息的 N 次调用收进一个折叠组，
+    // 组头「TOOL_CALLS · 工具调用 · N」；折叠时不再逐条罗列，展开后内部仍是各
+    // 工具面板（详情各自可折叠，phase 感知逻辑不变）。开合规则与思考区一致：
+    // 终态/历史默认整组折叠，流式默认展开看执行过程，手动开合经
+    // toolGroupToggled 跨重建尊重。流式占位**恒挂载**组根（无工具时整组隐藏）
+    // ——tool_call 事件只 bump "stream"（store.js），patchStreaming 是唯一增量
+    // 路径；若沿用「仅有 tools 时才 append」的旧结构，首个工具会 append 进
+    // 游离节点、直到下次全量重建才可见（预存在问题，此处顺带修复）。
     /** @type {Map<string, {update: Function}>} */
     const panels = new Map();
-    const toolsHolder = el("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } });
-    if (Array.isArray(msg.tools) && msg.tools.length > 0) {
-      for (const tool of msg.tools) {
-        const panel = createToolPanel(t);
-        panel.update(tool);
-        panels.set(String(tool.id), panel);
-        toolsHolder.appendChild(panel.root);
+    const isLive = Boolean(msg.streaming);
+    const hasTools = Array.isArray(msg.tools) && msg.tools.length > 0;
+    let toolGroup = null;
+    if (isLive || hasTools) {
+      const groupOpen = toolGroupToggled.has(String(msg.id))
+        ? /** @type {boolean} */ (toolGroupToggled.get(String(msg.id)))
+        : isLive;
+      toolGroup = createToolGroup(t, {
+        count: hasTools ? msg.tools.length : 0,
+        open: groupOpen,
+        onToggle: (open) => toolGroupToggled.set(String(msg.id), open),
+      });
+      if (hasTools) {
+        for (const tool of msg.tools) {
+          const panel = createToolPanel(t, { live: isLive });
+          panel.update(tool);
+          panels.set(String(tool.id), panel);
+          toolGroup.appendPanel(panel.root);
+        }
       }
-      card.appendChild(toolsHolder);
+      card.appendChild(toolGroup.root);
     }
 
     // 等待首增量（T5f：非流式模式显示「{persona} 正在回复中」，文案随 patch 刷新）
@@ -430,7 +464,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
           reasoningBody,
           attachmentsHolder,
           attachmentIds,
-          toolsHolder,
+          toolGroup,
           waitRow,
           waitLabel,
           panels,
@@ -560,6 +594,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       const open = userToggled
         ? /** @type {boolean} */ (reasoningToggled.get(`stream:${genId}`))
         : active; // 流式：自动展开；正文开始（active=false）自动收起
+      const wasOpen = refs.reasoningBlock.classList.contains("is-open");
       refs.reasoningBlock.classList.toggle("is-open", open);
       refs.reasoningBlock.style.display = "";
       if (refs.reasoningHeadState) {
@@ -567,14 +602,19 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
           ? t("msg.thinking", "THINKING · 思考中")
           : t("msg.reasoningDone", "已完成思考");
       }
-      // T4：展开状态下每次增量跟随最新思考输出滚到底部；仅距底 <40px 才滚
-      //（仿主滚动 pinned 思路），用户上翻阅读旧思考不被强制回弹
-      if (open && refs.reasoningBody) {
+      // T4/条目3：展开且「跟随」时滚到底部（跟随态由 buildReasoning 的滚动
+      // 监听维护：上翻暂停、回底恢复；程序化滚底自动回置跟随）；收→开瞬间
+      // 强制滚底一次以建立初始跟随态（合帧爆发曾让面板永久停在开头）
+      if (open && refs.reasoningBody
+        && (reasoningFollow.get(`stream:${genId}`) !== false || !wasOpen)) {
         const reasoningBodyEl = refs.reasoningBody;
-        if (reasoningBodyEl.scrollHeight - reasoningBodyEl.scrollTop - reasoningBodyEl.clientHeight < 40) {
-          reasoningBodyEl.scrollTop = reasoningBodyEl.scrollHeight;
-        }
+        reasoningBodyEl.scrollTop = reasoningBodyEl.scrollHeight;
       }
+    } else if (refs.reasoningBlock && !stream.reasoning && !stream.reasoningActive) {
+      // flush（v0.5.0 条目7）后新占位无思考内容：隐藏残留块并复位开合，
+      // 使下一段思考由收→开时仍能强制滚底建立跟随态
+      refs.reasoningBlock.style.display = "none";
+      refs.reasoningBlock.classList.remove("is-open");
     }
     // 附件（T2f：media 事件 → stream.attachments，按 file_id 去重增量 append）
     if (Array.isArray(stream.attachments) && refs.attachmentsHolder) {
@@ -586,16 +626,21 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       }
       refs.attachmentsHolder.style.display = refs.attachmentsHolder.childElementCount > 0 ? "" : "none";
     }
-    // 工具面板
+    // 工具面板（live=true：phase 感知自动开合，执行中展开/回填收起，条目2；
+    // 组级折叠——首个工具到达时更新组计数并展开整组，组根已在 buildMessage
+    // 恒挂载卡片，此处只管 append 与计数/可见性）
     for (const tool of stream.tools) {
       const id = String(tool.id);
       let panel = refs.panels.get(id);
       if (!panel) {
-        const created = createToolPanel(t);
+        const created = createToolPanel(t, { live: true });
         created.update(tool);
         refs.panels.set(id, created);
-        refs.toolsHolder.appendChild(created.root);
-        refs.toolsHolder.style.display = "";
+        if (refs.toolGroup) {
+          refs.toolGroup.appendPanel(created.root);
+          refs.toolGroup.setCount(refs.panels.size);
+          refs.toolGroup.autoOpen();
+        }
         panel = created;
       } else {
         panel.update(tool);

@@ -73,7 +73,7 @@ export function createStreamManager(transport, callbacks) {
       if (this.closed) return;
       this.generations += 1;
       const generation = this.generations;
-      // 每次订阅前先退订旧通道（bridge）或 abort 旧 fetch（standalone/mock）
+      // 每次订阅前先退订旧通道（bridge）或 abort 旧 fetch（standalone）
       await this.teardownSubscription();
       // 通知上层重置流式积累状态：服务端将从 seq=0 全量重放，重放即重建，
       // 上层旧积累（text/tools/attachments 等）不清空会被重放事件重复累加
@@ -273,6 +273,88 @@ export function createStreamManager(transport, callbacks) {
     /** @param {string} genId @returns {boolean} 是否存在活跃订阅 */
     has(genId) {
       return streams.has(genId);
+    },
+  };
+}
+
+/* ══ watch 订阅管理（v0.5.0 条目4：主动消息实时上屏） ════ */
+
+/**
+ * GET watch 单连接订阅管理：一条 SSE 收插件命名空间全部会话的主动消息
+ * watch_message 事件（服务端按 cid 多路复用；空闲期发 event: ping 保活帧，
+ * 断开后服务端 finally 清理全部 watch 队列）。
+ *
+ * 与生成流（createStreamManager）的差异：
+ * - 无终态：服务端由「断开关闭生成器」收尾，客户端仅响应流错误自动重连；
+ * - 每次重连服务端从 seq=0 重放连接缓冲——同一条消息会重复送达，去重由
+ *   上层按 message.id 幂等合并完成（w_ 本地 id 对同一条消息稳定）。
+ *
+ * @param {import("./bridge-client.js").Transport} transport
+ * @param {{onMessage?: (payload: {eventType?: string, parsed?: any, raw?: string, lastEventId?: string}) => void,
+ *          onState?: (state: "retrying"|"exhausted") => void}} [callbacks]
+ */
+export function createWatchManager(transport, callbacks = {}) {
+  const MAX_RETRIES = 3;
+  const RETRY_BASE_MS = 1000;
+  let started = false;
+  let alive = false; // 订阅存活或重试等待中（ensure 短路依据）
+  let retries = 0;
+  let retryTimer = 0;
+  let retryScheduled = false;
+  let generation = 0; // 连接代数（丢弃旧代回调）
+
+  function scheduleRetry() {
+    // 同一代连接只排一次重试：standalone 的 fetch 流错误会同时触发
+    // handlers.onError 与 subscribeSSE 返回 Promise reject，双路汇入此处
+    if (retryScheduled) return;
+    if (retries >= MAX_RETRIES) {
+      alive = false; // 放弃：下次 ensure()（如回到可见页）再试
+      retryScheduled = false;
+      callbacks.onState?.("exhausted");
+      return;
+    }
+    retryScheduled = true;
+    retries += 1;
+    callbacks.onState?.("retrying");
+    window.clearTimeout(retryTimer);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = 0;
+      connect();
+    }, RETRY_BASE_MS * retries);
+  }
+
+  function connect() {
+    generation += 1;
+    const gen = generation;
+    alive = true;
+    retryScheduled = false;
+    transport.subscribeSSE("watch", {
+      onMessage: (payload) => {
+        if (gen !== generation) return;
+        callbacks.onMessage?.(payload);
+      },
+      onError: () => {
+        if (gen !== generation) return;
+        scheduleRetry(); // 流被断开/异常：有限次自动重连（重放重复由上层按 id 去重）
+      },
+    }, {}).catch(() => {
+      if (gen === generation) scheduleRetry();
+    });
+  }
+
+  return {
+    /**
+     * 启动/恢复订阅（幂等）：连接存活或重试等待中无操作；未启动或重试耗尽
+     * 后（重新）建立连接，并复位重试计数。app.js 在 loadInitial 与
+     * visibilitychange 回到可见时调用，覆盖长时间断网后的自愈路径。
+     */
+    ensure() {
+      if (started && alive) return;
+      started = true;
+      window.clearTimeout(retryTimer);
+      retryTimer = 0;
+      retries = 0;
+      connect();
     },
   };
 }

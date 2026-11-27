@@ -28,11 +28,26 @@
     流式配置适配（read_streaming_response / config 端点透传）、并发 send 竞态
     （TOCTOU）、删除生成中会话（取消先行，已删历史不复活）；
   - J6：SSE 保活 ping（不占业务 seq）；
+  - D11/D12：非流式分段落库（v0.5.0 条目7，评审修正 A/B）——宿主分段回复 N 段
+    plain(streaming=False) 帧 = N 行 bot 历史 + N-1 个 flush{message_id} 事件，
+    末段保留到 end 落库（done.message_id = 真实末行 id，与条目6 幂等键衔接）、
+    stats 双变量（flush 只重置落库绑定，done.usage 不全零）、工具段不触发切段、
+    stats 先到不为空累积器造 stats-only 空行；
+  - W：主动消息被动通道（v0.5.0 条目4）——ws_sub_webui_ watch 队列按 cid 寻址、
+    fake_proactive_send 模拟适配器三路投递（流队列/纯被动/空闲）、complete 帧
+    消息边界 -> 每条主动消息独立 watch_message、生成中帧并入当前回复（宿主一致
+    语义）、媒体帧注册、级联删除摘队后消费循环存活自检退出、SSE 端点 + 断开
+    后队列清理（泄漏纪律）、standalone 路由表、缓冲条数上限（W7：长连接内存
+    与重连重放带宽有界，裁剪旧事件安全口径）；
+  - D13：SSE 重放 cursor 修复回归（非终态订阅不重复投递末尾事件）；
   - H：附件（宿主附件区落盘 + db 注册 + 索引 f_id↔attachment_id + 白名单 /
     防穿越 / 413 / 截断 / 孤儿清理）；
   - L：standalone 鉴权 / 限速 / token 纯逻辑；E/K：路由表精确注册、契约错误包、
     send→注入→排水→done 端到端、附件端点与级联删除链路；
-  - F 组空态骨架保留。
+  - F 组空态骨架保留；
+  - R：宿主实源锚点（条件核对）——.astrbot-src 为 gitignored 的本地 vendored
+    宿主源（4.29.4），存在时逐条 grep 条目4/7 承重假设的实源锚点（防 vendored
+    源漂移后桩面假设失真），缺席仅跳过不判败。
 
 用法（工作区任意目录均可）::
 
@@ -79,6 +94,7 @@ import core.routes as routes  # noqa: E402
 import core.sse as sse  # noqa: E402
 import core.standalone as standalone  # noqa: E402
 import core.uistore as uistore  # noqa: E402
+import core.watch_service as watch_service  # noqa: E402
 from astrbot.api.web import (  # noqa: E402
     PluginUploadFile,
     request as stub_request,
@@ -462,6 +478,35 @@ async def feed_frames(gen_id: str, frames: list[dict], interval: float = 0.01) -
     for frame in frames:
         await asyncio.sleep(interval)
         await mgr.put_back_queue(gen_id, frame)
+
+
+async def fake_proactive_send(hm: FakeHistoryManager, cid: str, text: str) -> None:
+    """模拟宿主适配器主动投递（webchat_adapter.send_by_session :86-134 实源语义）。
+
+    三路分流：存在非 ws_sub_ 流 id -> 对每个流 id 投 plain(streaming=True,
+    chain_type=None, message_id=该id) + complete 帧（模拟 webchat_event._send
+    emit_complete，每次独立 send 恰一帧 complete），不落库（适配器 :113-120 只
+    投流队列）；否则 targets = 全部活跃 id —— 纯被动 ws_sub_ 队列 -> 投帧后仍
+    兜底落库（:125-132）；无任何队列 -> 仅落库不投帧（:100-111 空闲路径）。
+    落库模拟 _save_proactive_message（platform_id=webchat/user_id=cid/content
+    {type:bot}/sender_id=bot，webchat_adapter.py:136-155）。
+    """
+    mgr = _stub_queue_mgr()
+    ids = mgr.list_back_request_ids(cid)
+    stream_ids = [rid for rid in ids if not rid.startswith("ws_sub_")]
+    targets = stream_ids or ids
+    if targets:
+        for target in targets:
+            await mgr.put_back_queue(target, {"type": "plain", "data": text, "streaming": True, "chain_type": None, "message_id": target})
+            await mgr.put_back_queue(target, {"type": "complete", "data": text, "streaming": True, "chain_type": None, "message_id": target})
+    if not stream_ids:  # 空闲路径 / 仅被动队列：兜底落库
+        await hm.insert(
+            platform_id="webchat",
+            user_id=cid,
+            content={"type": "bot", "message": [{"type": "plain", "text": text}]},
+            sender_id="bot",
+            sender_name="bot",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1294,6 +1339,347 @@ async def _collect_frames(source, frames: list[str], limit: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# D11/D12. 非流式分段落库（v0.5.0 条目7：宿主分段回复/多 Plain 链在 webui 出路
+# 不再丢前段；评审修正 A stats 双变量 / B 先 flush 再 accumulate）
+# ---------------------------------------------------------------------------
+
+
+async def _test_chat_segmented_flush() -> None:
+    print("== D11. 非流式分段落库：N 段=N 行 + N-1 个 flush，末段=done.message_id ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+
+    gen_id = await chat_service.start_generation(plugin, cid, "分段")
+    frames = [
+        {"type": "plain", "data": "第一段", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "plain", "data": "第二段", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "plain", "data": "第三段", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_id},
+    ]
+    await feed_frames(gen_id, frames)
+    entry = chat_service._GENERATIONS[gen_id]
+    await asyncio.wait_for(entry["task"], timeout=10)
+
+    events = [e["event"] for e in entry["buffer"]]
+    check(
+        "D11-1 事件序列 text_delta×3 + flush×2 + done（先 flush 再 accumulate）",
+        events == ["text_delta", "flush", "text_delta", "flush", "text_delta", "done"],
+        str(events),
+    )
+    bot_rows = [r for r in hm.rows if r.content.get("type") == "bot"]
+    check("D11-2 N 段落 N 行历史（不再只剩末段）", len(bot_rows) == 3, str(len(bot_rows)))
+    check(
+        "D11-3 各行正文独立且有序",
+        [pipeline_bridge.collect_plain_text_from_message_parts(r.content["message"]) for r in bot_rows] == ["第一段", "第二段", "第三段"],
+        str([r.content["message"] for r in bot_rows]),
+    )
+    flush_events = [e for e in entry["buffer"] if e["event"] == "flush"]
+    check(
+        "D11-4 flush 载荷 = {message_id: m_真实行id}（N-1 个）",
+        len(flush_events) == 2
+        and flush_events[0]["data"]["message_id"] == f"m_{bot_rows[0].id}"
+        and flush_events[1]["data"]["message_id"] == f"m_{bot_rows[1].id}"
+        and set(flush_events[0]["data"].keys()) == {"seq", "message_id"},
+        str([e["data"] for e in flush_events]),
+    )
+    done = entry["buffer"][-1]["data"]
+    check(
+        "D11-5 done.message_id = 真实末行 id（随机兜底分支不可达，条目6 幂等键衔接）",
+        done["message_id"] == f"m_{bot_rows[2].id}",
+        str(done),
+    )
+    check("D11-6 拆行后无行携带 agent_stats（本次无 stats 帧）", all(not r.content.get("agent_stats") for r in bot_rows))
+    check("D11-7 队列已清理", gen_id not in _stub_queue_mgr().back_queues)
+    check("D11-8 流式增量不受影响（每段全文一次 text_delta）", [e["data"]["delta"] for e in entry["buffer"] if e["event"] == "text_delta"] == ["第一段", "第二段", "第三段"])
+
+
+async def _test_chat_flush_stats_tools() -> None:
+    print("== D12. flush 与 stats/工具段组合：stats 绑定首行、工具段不切段、done.usage 不全零 ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+    stats_payload = json.dumps({"token_usage": {"input_other": 3, "input_cached": 2, "output": 5}, "current_context_tokens": 10})
+
+    gen_id = await chat_service.start_generation(plugin, cid, "带工具的分段")
+    frames = [
+        {"type": "plain", "data": stats_payload, "streaming": True, "chain_type": "agent_stats", "message_id": gen_id},
+        {"type": "plain", "data": "段一", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "plain", "data": json.dumps({"id": "c9", "name": "get_weather", "args": {}}), "streaming": False, "chain_type": "tool_call", "message_id": gen_id},
+        {"type": "plain", "data": json.dumps({"id": "c9", "result": "晴", "ts": 1.0}), "streaming": False, "chain_type": "tool_call_result", "message_id": gen_id},
+        {"type": "plain", "data": "段二", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_id},
+    ]
+    await feed_frames(gen_id, frames)
+    entry = chat_service._GENERATIONS[gen_id]
+    await asyncio.wait_for(entry["task"], timeout=10)
+
+    events = [e["event"] for e in entry["buffer"]]
+    check(
+        "D12-1 工具帧不触发切段（无 tool 段 flush）",
+        events == ["stats", "text_delta", "tool_call", "tool_result", "flush", "text_delta", "done"],
+        str(events),
+    )
+    bot_rows = [r for r in hm.rows if r.content.get("type") == "bot"]
+    check("D12-2 两行：段一+工具段同行、段二独立行", len(bot_rows) == 2, str(len(bot_rows)))
+    row1_types = [p["type"] for p in bot_rows[0].content["message"]]
+    check("D12-3 首行 parts 含正文与回填工具段", row1_types == ["plain", "tool_call"], str(row1_types))
+    check(
+        "D12-4 stats 绑定首个落库行（pending_stats 重置后末行不带，避免拆行双计）",
+        bot_rows[0].content.get("agent_stats", {}).get("token_usage", {}).get("output") == 5
+        and not bot_rows[1].content.get("agent_stats"),
+        str([r.content.get("agent_stats") for r in bot_rows]),
+    )
+    done = entry["buffer"][-1]["data"]
+    check(
+        "D12-5 done.usage 取 last_agent_stats（修正 A：flush 不清空，end 前无新 stats 帧不全零）",
+        done["usage"] == {"output": 5, "total": 10},
+        str(done),
+    )
+    check("D12-6 stats 实时事件恰一次", sum(1 for e in entry["buffer"] if e["event"] == "stats") == 1)
+
+    # stats 先到 + 单段：首帧 flush 不为空累积器造 stats-only 空行（stats 顺延绑定）
+    rows_before = len(hm.rows)
+    gen2 = await chat_service.start_generation(plugin, cid, "stats 单段")
+    await feed_frames(gen2, [
+        {"type": "plain", "data": stats_payload, "streaming": True, "chain_type": "agent_stats", "message_id": gen2},
+        {"type": "plain", "data": "唯一段", "streaming": False, "chain_type": None, "message_id": gen2},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen2},
+    ])
+    await asyncio.wait_for(chat_service._GENERATIONS[gen2]["task"], timeout=10)
+    new_rows = hm.rows[rows_before:]
+    bot_rows2 = [r for r in new_rows if r.content.get("type") == "bot"]
+    check("D12-7 单段恰落一行（无 stats-only 空行）", len(bot_rows2) == 1 and pipeline_bridge.collect_plain_text_from_message_parts(bot_rows2[0].content["message"]) == "唯一段", str(len(bot_rows2)))
+    check("D12-8 该行携带 stats（顺延绑定）", bot_rows2[0].content.get("agent_stats", {}).get("token_usage", {}).get("output") == 5)
+    check("D12-9 无 flush 事件（单段无需切段）", all(e["event"] != "flush" for e in chat_service._GENERATIONS[gen2]["buffer"]))
+
+
+async def _test_stream_replay_no_duplicate() -> None:
+    print("== D13. SSE 重放 cursor 修复回归：非终态订阅不重复投递末尾事件 ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+
+    gen_id = await chat_service.start_generation(plugin, cid, "重放去重")
+    await feed_frames(gen_id, [{"type": "plain", "data": "前半", "streaming": True, "chain_type": None, "message_id": gen_id}])
+    entry = chat_service._GENERATIONS[gen_id]
+    check("D13-0 前置事件已缓冲", await wait_for(lambda: len(entry["buffer"]) >= 1))
+
+    received: list[dict] = []
+
+    async def _consume() -> None:
+        async for item in chat_service.iter_events(gen_id):
+            received.append(item)
+
+    consumer = asyncio.ensure_future(_consume())
+    check("D13-1 订阅即全量重放存量", await wait_for(lambda: len(received) >= 1))
+    await feed_frames(gen_id, [
+        {"type": "plain", "data": "后半", "streaming": True, "chain_type": None, "message_id": gen_id},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_id},
+    ])
+    await asyncio.wait_for(consumer, timeout=5)
+    seqs = [i["data"]["seq"] for i in received]
+    check("D13-2 无重复投递（cursor 推进到 seq+1）", len(seqs) == len(set(seqs)), str(seqs))
+    check(
+        "D13-3 收到序列与缓冲逐条一致（非终态唤醒后不重投末尾事件）",
+        [i["event"] for i in received] == [e["event"] for e in entry["buffer"]] == ["text_delta", "text_delta", "done"],
+        str([i["event"] for i in received]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# W. 主动消息被动通道（v0.5.0 条目4）：ws_sub_webui_ watch 队列 + complete 帧
+# 消息边界 -> 每条主动消息独立 watch_message；纪律镜像评审修正 D
+# ---------------------------------------------------------------------------
+
+
+def _watch_msg_events(buffer) -> list[dict]:
+    """取缓冲中全部 watch_message 事件数据。"""
+    return [e["data"] for e in buffer if e["event"] == "watch_message"]
+
+
+async def _test_watch_channel() -> None:
+    print("== W1-W4/W6. watch 通道：三路投递 / 消息边界 / 纪律 ==")
+    chat_service._GENERATIONS.clear()
+    watch_service._LIVE_STREAMS.clear()
+    sandbox = fresh_sandbox()
+    hostdir = set_stub_host_data(sandbox) / "attachments"
+    hostdir.mkdir(parents=True, exist_ok=True)
+    (hostdir / "bot_watch.png").write_bytes(b"png")
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+    mgr = _stub_queue_mgr()
+
+    stream = watch_service.WatchStream(plugin.context, plugin.data_dir())
+    # 轮询超时常量提前注入：消费循环的 wait_for 在进入时读值，后改无法唤醒
+    # 已挂起的 30s 等待（W4 存活自检的时序前提）
+    real_poll = watch_service.WATCH_IDLE_POLL_SECONDS
+    watch_service.WATCH_IDLE_POLL_SECONDS = 0.05
+    try:
+        await stream.start()
+        check("W1-1 每 cid 建 ws_sub_webui_ 队列（前缀纪律）", await wait_for(lambda: any(r.startswith("ws_sub_webui_") for r in mgr.list_back_request_ids(cid)), timeout=2))
+        watch_rid = next((r for r in mgr.list_back_request_ids(cid) if r.startswith("ws_sub_webui_")), "")
+
+        # 空闲路径（仅被动队列）：投帧 + 兜底落库
+        await fake_proactive_send(hm, cid, "主动消息甲")
+        check(
+            "W1-2 complete 帧边界 -> 独立 watch_message 事件",
+            await wait_for(lambda: len(_watch_msg_events(stream.buffer)) == 1, timeout=2),
+            str(stream.buffer),
+        )
+        evt = _watch_msg_events(stream.buffer)[0]
+        message = evt["message"]
+        check(
+            "W1-3 载荷契约 {seq,cid,message{id,role,text,ts}}",
+            set(evt.keys()) == {"seq", "cid", "message"}
+            and set(message.keys()) == {"id", "role", "text", "ts"}
+            and message["id"].startswith("w_")
+            and message["role"] == "assistant"
+            and message["text"] == "主动消息甲",
+            str(evt),
+        )
+        check("W1-4 宿主兜底落库一行 bot（纯被动队列仍落库）", len([r for r in hm.rows if r.content.get("type") == "bot"]) == 1)
+
+        # 两条主动消息 = 两个独立消息事件（不合并；本地 id 互异）
+        await fake_proactive_send(hm, cid, "主动消息乙")
+        check(
+            "W1-5 每条主动消息恰一事件、独立 id",
+            await wait_for(lambda: len(_watch_msg_events(stream.buffer)) == 2, timeout=2)
+            and _watch_msg_events(stream.buffer)[1]["message"]["text"] == "主动消息乙"
+            and _watch_msg_events(stream.buffer)[0]["message"]["id"] != _watch_msg_events(stream.buffer)[1]["message"]["id"],
+            str(_watch_msg_events(stream.buffer)),
+        )
+        check("W1-6 分段逐条落库（每段一行平台历史）", len([r for r in hm.rows if r.content.get("type") == "bot"]) == 2)
+
+        # 生成中路径：存在非 ws_sub_ 流队列 -> 帧只进流队列并入当前回复（宿主
+        # 一致语义），watch 收不到帧、无额外落库
+        rows_before = len(hm.rows)
+        gen_id = await chat_service.start_generation(plugin, cid, "生成中撞主动")
+        # start_generation 同步占位但注入异步：必须等 gen back_queue 注册后，
+        # fake_proactive_send 的三路分流才能看到流队列（W2 断言的时序前提）
+        check("W2-1 生成注入落地且无新 watch_message", await wait_for(lambda: gen_id in mgr.back_queues, timeout=2) and len(_watch_msg_events(stream.buffer)) == 2)
+        await fake_proactive_send(hm, cid, "生成期主动帧")
+        await asyncio.sleep(0.05)
+        check("W2-2 生成期主动帧不进 watch（适配器只投流队列）", len(_watch_msg_events(stream.buffer)) == 2, str(len(_watch_msg_events(stream.buffer))))
+        # 生成注入会落一行用户消息（rows_before 快照）；此期间无新增 bot 行
+        check("W2-3 生成期主动帧不额外落库", len([r for r in hm.rows if r.content.get("type") == "bot"]) == 2, str(len(hm.rows) - rows_before))
+        await feed_frames(gen_id, [{"type": "end", "data": "", "streaming": False, "message_id": gen_id}])
+        await asyncio.wait_for(chat_service._GENERATIONS[gen_id]["task"], timeout=10)
+        gen_rows = [r for r in hm.rows[rows_before:] if r.content.get("type") == "bot"]
+        check(
+            "W2-4 生成期帧并入当前回复正文（宿主一致，文档标注）",
+            len(gen_rows) == 1 and "生成期主动帧" in pipeline_bridge.collect_plain_text_from_message_parts(gen_rows[0].content["message"]),
+            str([r.content for r in gen_rows]),
+        )
+
+        # 媒体帧经 watch：注册索引 -> watch_message 携带契约 meta
+        await mgr.put_back_queue(watch_rid, {"type": "image", "data": "[IMAGE]bot_watch.png", "streaming": True, "message_id": watch_rid})
+        await mgr.put_back_queue(watch_rid, {"type": "complete", "data": "", "streaming": True, "chain_type": None, "message_id": watch_rid})
+        check(
+            "W6-1 媒体帧 -> watch_message 携带 attachments 契约 meta",
+            await wait_for(lambda: len(_watch_msg_events(stream.buffer)) == 3, timeout=2),
+            str(_watch_msg_events(stream.buffer)),
+        )
+        media_msg = _watch_msg_events(stream.buffer)[2]["message"]
+        check(
+            "W6-2 attachments 为 public_meta 形状（file_id/kind/name）",
+            (media_msg["text"] or "") == ""
+            and len(media_msg.get("attachments") or []) == 1
+            and media_msg["attachments"][0]["kind"] == "image"
+            and media_msg["attachments"][0]["name"] == "bot_watch.png"
+            and media_msg["attachments"][0]["file_id"].startswith("f_"),
+            str(media_msg),
+        )
+
+        # 坏载荷防御：非 dict 不炸 watch
+        await mgr.put_back_queue(watch_rid, "garbage")
+        await asyncio.sleep(0.05)
+        check("W6-3 坏载荷忽略", len(_watch_msg_events(stream.buffer)) == 3)
+
+        # 级联删除摘队 -> 存活自检退出（finally remove 幂等；轮询常量已提前注入）
+        mgr.remove_queues(cid)  # 模拟级联删除 remove_queues(cid)（含 watch 队列）
+        task = stream.tasks.get(cid)
+        check("W4-1 队列被摘后消费循环自行退出", await wait_for(lambda: task is not None and task.done(), timeout=2))
+    finally:
+        watch_service.WATCH_IDLE_POLL_SECONDS = real_poll
+        await stream.stop()
+
+    check("W3-1 stop 后 watch 队列全部清理（泄漏纪律）", all(not r.startswith("ws_sub_webui_") for r in mgr.list_back_request_ids(cid)), str(mgr.list_back_request_ids(cid)))
+    check("W3-2 活跃流登记清空", watch_service._LIVE_STREAMS == set() and not stream.tasks)
+    check("W3-3 stop 幂等", await stream.stop() is None and not stream.tasks)
+    # watch 队列 request_id 不进 single-flight 任务表（不占用生成位）
+    check("W3-4 watch 不进生成任务表", all(not gen.startswith("ws_sub_webui_") for gen in chat_service._GENERATIONS), str(list(chat_service._GENERATIONS)))
+
+
+async def _test_watch_buffer_cap() -> None:
+    print("== W7. watch 缓冲条数上限（评审修复：长连接不无限累积，重放带宽有界）==")
+    stream = watch_service.WatchStream(FakeContext())
+    for i in range(watch_service.WATCH_BUFFER_MAX_EVENTS + 10):
+        stream.append("watch_message", {"cid": "c", "message": {"id": f"w_{i}", "role": "assistant", "text": str(i), "ts": ""}})
+    check(
+        "W7-1 缓冲收敛到上限（旧事件裁剪）",
+        len(stream.buffer) == watch_service.WATCH_BUFFER_MAX_EVENTS,
+        str(len(stream.buffer)),
+    )
+    replay = sse.buffer_replay(stream.buffer)
+    seqs = [item["data"]["seq"] for item in replay]
+    check(
+        "W7-2 seq 全局单调不回绕（裁剪后重放连续可见段）",
+        seqs == list(range(10, watch_service.WATCH_BUFFER_MAX_EVENTS + 10)),
+        str((seqs[:2], seqs[-2:])),
+    )
+    check(
+        "W7-3 重放为最近可见范围（非全量，漏超老消息安全口径）",
+        replay[0]["data"]["message"]["text"] == "10" and replay[-1]["data"]["message"]["text"] == str(watch_service.WATCH_BUFFER_MAX_EVENTS + 9),
+        str(replay[0]["data"]["message"]),
+    )
+
+
+async def _test_watch_routes() -> None:
+    print("== W5. watch SSE 端点：注册 / 多路复用 / 断开清理 / standalone 路由 ==")
+    chat_service._GENERATIONS.clear()
+    watch_service._LIVE_STREAMS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid1 = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    cid2 = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+    mgr = _stub_queue_mgr()
+
+    routes.register_routes(plugin)
+    handlers = {(route, tuple(sorted(methods))): view for route, view, methods, _d in plugin.context.routes}
+    resp = await handlers[("/astrbot_plugin_webui/watch", ("GET",))]()
+    check("W5-1 watch 200 + event-stream", resp["__type"] == "stream" and resp["status"] == 200 and resp["content_type"] == "text/event-stream", str(resp))
+
+    frames: list[str] = []
+    consumer = asyncio.ensure_future(_collect_frames(resp["content"], frames, limit=2))
+    # 两个会话各自的主动消息都进同一条 SSE（cid 多路复用）
+    check("W5-2 端点为全部会话建 watch", await wait_for(lambda: any(r.startswith("ws_sub_webui_") for r in mgr.list_back_request_ids(cid1)) and any(r.startswith("ws_sub_webui_") for r in mgr.list_back_request_ids(cid2)), timeout=2))
+    await fake_proactive_send(hm, cid2, "二号会话主动")
+    check("W5-3 SSE 收到带 cid 的 watch_message 帧", await wait_for(lambda: len(frames) >= 1 and "event: watch_message" in frames[0] and '"cid": ' in frames[0] and "二号会话主动" in frames[0], timeout=2), str(frames[:1]))
+    consumer.cancel()
+    try:
+        await consumer
+    except (asyncio.CancelledError, StopAsyncIteration):
+        pass
+    # 断开路径以服务端生成器关闭为准：取消消费任务 + remove_back_queue
+    check("W5-4 断开后 watch 队列全部清理", await wait_for(lambda: all(not r.startswith("ws_sub_webui_") for r in mgr.list_back_request_ids(cid1)) and all(not r.startswith("ws_sub_webui_") for r in mgr.list_back_request_ids(cid2)), timeout=2), str((mgr.list_back_request_ids(cid1), mgr.list_back_request_ids(cid2))))
+    check("W5-5 活跃流登记清空", watch_service._LIVE_STREAMS == set())
+
+    # standalone 路由表（L-23 同款静态断言）
+    import re as _re
+
+    watch_match = [name for m, pat, name in standalone._API_ROUTES if m == "GET" and _re.fullmatch(pat, "watch")]
+    check("W5-6 GET watch 入独立端口路由表", watch_match == ["handle_watch"], str(watch_match))
+
+
+# ---------------------------------------------------------------------------
 # H. attachment_service.py：防穿越 / 白名单 / 413 / 截断 / 索引 / 孤儿清理
 # ---------------------------------------------------------------------------
 
@@ -1633,6 +2019,7 @@ def test_routes() -> None:
         "/astrbot_plugin_webui/send": ["POST"],
         "/astrbot_plugin_webui/stop/<gen_id>": ["POST"],
         "/astrbot_plugin_webui/stream/<gen_id>": ["GET"],
+        "/astrbot_plugin_webui/watch": ["GET"],
         "/astrbot_plugin_webui/upload": ["POST"],
         "/astrbot_plugin_webui/files/<file_id>": ["GET"],
         "/astrbot_plugin_webui/ui/settings": ["GET", "POST"],
@@ -1934,6 +2321,44 @@ async def _test_routes_attachments() -> None:
 
 
 # ---------------------------------------------------------------------------
+# R. 宿主实源锚点（条件核对）：.astrbot-src 为 gitignored 的本地 vendored 宿主
+# 源（4.29.4），存在时核对条目4/7 的承重假设（三路投递/仅被动兜底落库/complete
+# 帧消息边界/ws_sub_ 前缀/back_queues 字段/end 唯一性）；缺席（未随 checkout）
+# 仅跳过不判败——桩面 W/D 组已覆盖行为等价，锚点只防 vendored 源漂移。
+# ---------------------------------------------------------------------------
+
+
+def test_host_source_anchors() -> None:
+    print("== R. 宿主实源锚点（.astrbot-src 存在时核对，缺席跳过） ==")
+    host_root = PLUGIN_ROOT / ".astrbot-src" / "astrbot"
+    if not host_root.is_dir():
+        print("  SKIP  无 vendored 宿主源码（.astrbot-src 未随 checkout，gitignored）——锚点核对不适用")
+        return
+    version_file = host_root / "__init__.py"
+    version_ok = version_file.is_file() and "__version__ = \"4.29." in version_file.read_text(encoding="utf-8", errors="ignore")
+    check("R0 vendored 宿主版本 4.29.x（假设适用版本）", version_ok, str(version_file))
+    anchors = [
+        ("适配器 ws_sub_ 流/被动分流", "core/platform/sources/webchat/webchat_adapter.py", 'startswith("ws_sub_")'),
+        ("适配器 list_back_request_ids 按 cid 寻址", "core/platform/sources/webchat/webchat_adapter.py", "list_back_request_ids"),
+        ("适配器 仅被动队列兜底 _save_proactive_message", "core/platform/sources/webchat/webchat_adapter.py", "_save_proactive_message"),
+        ("webchat_event complete 帧（消息边界）", "core/platform/sources/webchat/webchat_event.py", '"type": "complete"'),
+        ("webchat_event end 帧（收尾唯一出口）", "core/platform/sources/webchat/webchat_event.py", '"type": "end"'),
+        ("队列管理器 list_back_request_ids", "core/platform/sources/webchat/webchat_queue_mgr.py", "def list_back_request_ids"),
+        ("队列管理器 _conversation_back_requests 登记", "core/platform/sources/webchat/webchat_queue_mgr.py", "_conversation_back_requests"),
+        ("队列管理器 back_queues 字段（存活自检依据）", "core/platform/sources/webchat/webchat_queue_mgr.py", "self.back_queues"),
+        ("live_chat ws_sub_ 被动订阅范式", "dashboard/services/live_chat_service.py", 'ws_sub_{uuid'),
+        ("live_chat finally remove_back_queue", "dashboard/services/live_chat_service.py", "remove_back_queue"),
+        ("scheduler 收尾 event.send(None)（end 唯一性）", "core/pipeline/scheduler.py", "await event.send(None)"),
+        ("run_util agent_stats 帧直接投递", "core/astr_agent_run_util.py", 'resp.type == "agent_stats"'),
+        ("run_util 非流式 reasoning 跳过", "core/astr_agent_run_util.py", 'chain.type == "reasoning"'),
+    ]
+    for desc, rel, needle in anchors:
+        path = host_root / rel
+        ok = path.is_file() and needle in path.read_text(encoding="utf-8", errors="ignore")
+        check(f"R1 宿主锚点 {desc}", ok, str(path))
+
+
+# ---------------------------------------------------------------------------
 # F. 仍为桩的面：NotImplementedError 桩契约（当前无桩面，骨架保留）
 # ---------------------------------------------------------------------------
 
@@ -1969,6 +2394,7 @@ def check_docstrings() -> None:
     modules = (
         routes, persona_service, conversation_service, chat_service,
         attachment_service, pipeline_bridge, uistore, sse, standalone,
+        watch_service,
     )
     bad: list[str] = []
     for module in modules:
@@ -1998,6 +2424,12 @@ def main() -> int:
     asyncio.run(_test_chat_concurrent_send())
     asyncio.run(_test_delete_while_generating())
     asyncio.run(_test_sse_ping())
+    asyncio.run(_test_chat_segmented_flush())
+    asyncio.run(_test_chat_flush_stats_tools())
+    asyncio.run(_test_stream_replay_no_duplicate())
+    asyncio.run(_test_watch_channel())
+    asyncio.run(_test_watch_buffer_cap())
+    asyncio.run(_test_watch_routes())
     test_attachment_unit()
     asyncio.run(_test_attachment_store())
     asyncio.run(_test_orphan_sweep())
@@ -2005,6 +2437,7 @@ def main() -> int:
     test_routes()
     asyncio.run(_test_routes_attachments())
     test_stub_surfaces()
+    test_host_source_anchors()
     check_docstrings()
 
     total = PASSED + len(FAILURES)

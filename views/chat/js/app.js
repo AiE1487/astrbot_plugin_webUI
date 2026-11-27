@@ -3,16 +3,17 @@
  *
  * 启动顺序：
  *   加载屏（#1e1e1e 底、通长进度条、左下版本、右下 astrbot_plugin_webui // vX.Y.Z）
- *   → initTransport（bridge 探测 / postMessage 兜底 / standalone / mock）
+ *   → initTransport（bridge 探测 / postMessage 兜底 / standalone；全部失败 →
+ *     加载屏错误态「加载不成功，请刷新后重试」，v0.5.0 条目5 移除 mock 演示）
  *   → standalone 401 时登录卡（页内自绘，POST /api/login）
  *   → personas/conversations/history 装载（进度条推进）→ 加载屏淡出（数据就绪后）
- *   → 心跳（30s + visibilitychange）驱动断线重连横幅。
+ *   → 心跳（30s + visibilitychange）驱动断线重连横幅 + 主动消息 watch 自愈。
  *
  * 顶栏：Logo+插件名（左）、当前人格名+青色下划线（中）、连接状态/语言/侧栏折叠（右）。
  * 右轨：大号青色会话编号 01 / ∞ + 半调网点装饰（§6.2）。
  */
 
-import { PLUGIN_NAME, PLUGIN_VERSION, initTransport } from "./bridge-client.js";
+import { PLUGIN_NAME, PLUGIN_VERSION, initTransport, lookupLocaleText } from "./bridge-client.js";
 import { createApi } from "./api.js";
 import { createStore } from "./store.js";
 import { createSidebar } from "./components/sidebar.js";
@@ -60,8 +61,9 @@ async function boot() {
 
   /* ── 传输层 ─────────────────────────────────────────── */
 
-  const forceMock = new URLSearchParams(window.location.search).get("mock") === "1";
-  const transport = await initTransport({ forceMock });
+  // 全部探测失败时 initTransport 抛 TransportError → boot catch 渲染加载屏
+  // 错误态（v0.5.0 条目5：不再有 mock 假数据兜底）
+  const transport = await initTransport();
   t = transport.t;
   setProgress(22, "loading.initial");
 
@@ -167,13 +169,10 @@ async function boot() {
   /* ── 横幅 / 顶栏 / 右轨（M4 ②③） ───────────────────── */
 
   /** @type {HTMLElement|null} */
-  let mockBanner = null;
-  /** @type {HTMLElement|null} */
   let streamBanner = null;
   /** @type {HTMLElement|null} */
   let goneBanner = null;
   // 用户关闭标记（评审发现 7）：关闭后短路重建条件，横幅不再随 store flush 复活
-  let mockBannerDismissed = false;
   let streamBannerDismissed = false;
 
   function buildBanner(kind, text, dismissible, onDismiss) {
@@ -186,7 +185,6 @@ async function boot() {
         "aria-label": t("dialog.close", "关闭"),
         onclick: () => {
           banner.remove();
-          if (banner === mockBanner) mockBanner = null;
           if (banner === streamBanner) streamBanner = null;
           if (banner === goneBanner) {
             goneBanner = null;
@@ -247,17 +245,6 @@ async function boot() {
     if (store.state.bannerGone) {
       goneBanner = buildBanner("is-warning", t("banner.gone", "生成流已失效（会话已结束或缓冲过期），已停止恢复"), true);
       bannerSlot.appendChild(goneBanner);
-    }
-    if (store.state.mode === "mock" && !mockBannerDismissed) {
-      mockBanner = buildBanner(
-        "is-info",
-        t("banner.mock", "演示模式（mock）：当前数据为本地假数据，不影响真实宿主"),
-        true,
-        () => {
-          mockBannerDismissed = true;
-        },
-      );
-      bannerSlot.appendChild(mockBanner);
     }
 
     // 侧栏折叠（W3）：折叠态挂 #app（桌面网格列归零 → 对话区扩展；手机端抽屉收起）
@@ -370,16 +357,18 @@ async function boot() {
 
   /* ── 心跳（断线重连横幅驱动） ───────────────────────── */
 
-  if (store.state.mode !== "mock") {
-    // 未登录（standalone 401）时跳过心跳：此时 health 必 401，会把连接徽标
-    // 误置为「重连中」（v0.3.3 修复）；登录成功后 needsLogin 翻 false 恢复心跳
-    window.setInterval(() => {
-      if (!document.hidden && !store.state.needsLogin) store.ping();
-    }, 30000);
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !store.state.needsLogin) store.ping();
-    });
-  }
+  // 未登录（standalone 401）时跳过心跳：此时 health 必 401，会把连接徽标
+  // 误置为「重连中」（v0.3.3 修复）；登录成功后 needsLogin 翻 false 恢复心跳。
+  // 回到可见页时顺带恢复主动消息 watch（v0.5.0 条目4：重试耗尽后的自愈路径）
+  window.setInterval(() => {
+    if (!document.hidden && !store.state.needsLogin) store.ping();
+  }, 30000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !store.state.needsLogin) {
+      store.ping();
+      store.ensureWatch();
+    }
+  });
 
   /* ── 语言/上下文变化（bridge onContext；语言切换重渲染） ── */
 
@@ -391,8 +380,29 @@ async function boot() {
 
 boot().catch((error) => {
   console.error("[webui] boot failed:", error);
-  const statusNode = document.querySelector("#loading-screen .ls-status");
-  if (statusNode) {
-    statusNode.textContent = `✕ BOOT FAILED · ${String(error?.message ?? error).slice(0, 120)}`;
-  }
+  renderBootFailure();
 });
+
+/**
+ * boot 失败终态（v0.5.0 条目5：mock 演示模式移除后的统一失败出口）——传输层
+ * 探测全部失败/装配异常时在加载屏渲染「加载不成功，请刷新后重试」+ 刷新按钮。
+ * 挂载点选加载屏：banner 与空态都依赖 store/组件装配，transport 失败时无任何
+ * 数据，加载屏是唯一始终在场的 UI；文案经 lookupLocaleText 按浏览器语言取
+ * 内置字典（transport 未就绪，组件层 t 不可用），具体报错仅进控制台。
+ */
+function renderBootFailure() {
+  const screen = document.getElementById("loading-screen");
+  if (!screen) return;
+  const statusNode = screen.querySelector(".ls-status");
+  if (statusNode) {
+    statusNode.textContent = `✕ ${lookupLocaleText("error.transportUnavailable", "加载不成功，请刷新后重试")}`;
+  }
+  screen.appendChild(el("div", { class: "ls-retry" },
+    el("button", {
+      class: "btn-primary",
+      type: "button",
+      text: lookupLocaleText("error.refresh", "刷新重试"),
+      onclick: () => window.location.reload(),
+    }),
+  ));
+}

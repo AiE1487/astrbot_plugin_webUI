@@ -62,6 +62,10 @@ const ICON_PATHS = {
   trash: `<path ${STROKE_ATTRS} d="M4 7h16M10 7V4.5h4V7M6.5 7 7.5 20h9L17.5 7M10 11v5.5M14 11v5.5"/>`,
   image: `<rect ${STROKE_ATTRS} x="3" y="5" width="18" height="14" rx="2"/><circle ${STROKE_ATTRS} cx="8.5" cy="9.5" r="1.6"/><path ${STROKE_ATTRS} d="M3 16.5 8 12l4 3.5 4-4 5 5"/>`,
   fileText: `<path ${STROKE_ATTRS} d="M6 3h8l5 5v13H6V3Z"/><path ${STROKE_ATTRS} d="M14 3v5h5M9 12h6M9 16h6"/>`,
+  // record/video（v0.5.0 条目1：灯箱按附件 kind 显示对应图标——语音/视频，
+  // 其余非图片 kind 回退 fileText；手写静态路径，与 image/fileText 同风格）
+  record: `<rect ${STROKE_ATTRS} x="9" y="3.5" width="6" height="11" rx="3"/><path ${STROKE_ATTRS} d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>`,
+  video: `<rect ${STROKE_ATTRS} x="3" y="6.5" width="12.5" height="11" rx="2"/><path ${STROKE_ATTRS} d="M15.5 10.5 21 7.5v9l-5.5-3"/>`,
   chevronDown: `<path ${STROKE_ATTRS} d="M6 9.5 12 15.5 18 9.5"/>`,
   close: `<path ${STROKE_ATTRS} d="M6 6l12 12M18 6 6 18"/>`,
   user: `<circle ${STROKE_ATTRS} cx="12" cy="8" r="3.6"/><path ${STROKE_ATTRS} d="M4.5 20.5c.8-4 3.9-6 7.5-6s6.7 2 7.5 6"/>`,

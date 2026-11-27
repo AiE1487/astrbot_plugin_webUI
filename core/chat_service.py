@@ -379,7 +379,10 @@ async def iter_events(gen_id: str, after_seq: int = 0):
     try:
         while True:
             for item in sse.buffer_replay(entry["buffer"], cursor):
-                cursor = item["data"]["seq"]
+                # cursor 语义 = 「期望收到的下一个 seq」（sse.buffer_replay 契约）：
+                # 必须推进到 seq+1，否则每次唤醒都会重投上一条末尾事件
+                # （非终态订阅的重复 text_delta/flush——修复回归见 N3 组）
+                cursor = item["data"]["seq"] + 1
                 yield item
             if entry["finished"]:
                 return

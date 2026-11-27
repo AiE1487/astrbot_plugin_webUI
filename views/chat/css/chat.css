@@ -13,7 +13,7 @@
   gap: 16px;
 }
 
-/* ── 横幅（断线重连 / 流式不可用 / mock 演示） ─────────── */
+/* ── 横幅（断线重连 / 流式不可用 / 流失效） ─────────── */
 .banner {
   display: flex;
   align-items: center;
@@ -809,6 +809,57 @@
   color: var(--text-primary);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* 灯箱文件卡（v0.5.0 条目1：非图片附件按 kind 显示对应图标 + 文件名 +
+   mime/大小信息行，不再一律按图片处理） */
+.lightbox .lb-file-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 92vw;
+}
+
+.lightbox .lb-file {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px 20px;
+  border: 1px solid var(--line-border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.lightbox .lb-file .lb-file-icon {
+  display: inline-flex;
+  color: var(--accent);
+  flex: none;
+}
+
+.lightbox .lb-file .lb-file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.lightbox .lb-file .lb-file-name {
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.lightbox .lb-file .lb-file-meta {
+  font-family: var(--font-mono-tag);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* 文件卡内嵌文本摘要（text 附件）：宽度随卡片、高度让位文件卡 */
+.lightbox .lb-file-wrap .lb-text {
+  max-width: 100%;
+  max-height: 50vh;
 }
 
 /* 灯箱图片加载失败回退：占位图标而非破图 */

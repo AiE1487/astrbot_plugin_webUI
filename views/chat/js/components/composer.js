@@ -20,7 +20,7 @@
  */
 
 import { el, icon } from "../icons.js";
-import { toast } from "./panels.js";
+import { formatSize, toast } from "./panels.js"; // formatSize 与灯箱文件卡共用（v0.5.0 条目1）
 
 // 白名单与后端默认值对齐（attachment_service.py IMAGE_EXTENSIONS；
 // _conf_schema.json attachment_text_whitelist 默认值），避免「前端收了、后端必拒」
@@ -32,14 +32,6 @@ const IMAGE_MAX_EDGE = 2048;
 function extOf(name) {
   const match = /\.([A-Za-z0-9]+)$/.exec(name || "");
   return match ? match[1].toLowerCase() : "";
-}
-
-/** @param {number} size */
-function formatSize(size) {
-  if (!Number.isFinite(size) || size < 0) return "";
-  if (size < 1024) return `${size}B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)}MB`;
 }
 
 /** @param {DataTransfer|null} clipboardData */
@@ -286,7 +278,7 @@ export function createComposer({ root, store, api, t }) {
       updateChip(key, {});
       try {
         const prepared = isImage ? await compressImage(file) : file;
-        // 进度回调：standalone（XHR 真进度）/ mock（模拟）会触发；bridge 协议无进度事件
+        // 进度回调：standalone（XHR 真进度）会触发；bridge 协议无进度事件
         const meta = await api.upload(prepared, (p) => updateChip(key, { progress: p })); // 413/415 由 ApiError.slug 区分
         updateChip(key, { meta });
       } catch (error) {

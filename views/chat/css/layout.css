@@ -195,7 +195,7 @@
   50% { opacity: 0.25; }
 }
 
-/* 语言切换（仅 standalone/mock 出现） */
+/* 语言切换（仅 standalone 出现） */
 .locale-btn {
   height: 26px;
   padding: 0 8px;
@@ -448,6 +448,18 @@
   color: var(--text-caption);
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+/* boot 失败终态（v0.5.0 条目5）：「加载不成功」提示下方挂刷新重试按钮 */
+#loading-screen .ls-retry {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(18vh - 84px);
+}
+
+#loading-screen .ls-retry .btn-primary {
+  min-width: 128px;
 }
 
 #loading-screen .ls-corner {

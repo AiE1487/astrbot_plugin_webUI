@@ -22,13 +22,21 @@
  *
  * 流式状态机（单条生成）：
  *   sending → streaming（reasoning/text/tool 事件持续合入）
- *   → 终态 done：构造完整 assistant 消息入历史
+ *   → flush（分段落库边界，v0.5.0 条目7）：当前积累定格为独立分段消息
+ *     （stream.flushed，真实历史行 id），后续 delta 归入新占位；SSE 全量重放
+ *     会重复送达 flush，按 message_id 幂等处理
+ *   → 终态 done：构造完整 assistant 消息入历史（与已加载历史行按 id 幂等合并
+ *     ——done.message_id 与历史行 id 同源，防「刷新后出现两个回复」条目6）
  *   → 终态 stopped：保留部分文本 + stopped 徽标
  *   → 终态 error(fatal)：错误面板；code=model_not_multimodal 用专门文案并标记失败
+ *
+ * watch 订阅（v0.5.0 条目4）：GET watch 单连接收全部会话的主动消息
+ * watch_message 事件，当前会话按消息 id 幂等并入历史实时上屏；其余会话待
+ * 切换时经历史页1整页替换拉到落库行（w_ 本地 id 不稳定，自愈去重）。
  */
 
 import { safeStorage } from "./bridge-client.js";
-import { createStreamManager } from "./sse.js";
+import { createStreamManager, createWatchManager } from "./sse.js";
 import { toast } from "./components/panels.js";
 
 const KEY_CURRENT_CID = "webui.currentCid";
@@ -103,6 +111,23 @@ function normalizeMessage(raw) {
 }
 
 /**
+ * 按真实消息 id 幂等合并进历史（v0.5.0 条目6）：id 已存在则原位替换，否则
+ * 追加。done.message_id 与 GET history/<cid> 返回的该行 id 精确相等（同为
+ * "m_<平台行id>"，契约同源），刷新恢复场景下重放重建的终态消息与已加载历史
+ * 行碰撞时替换而非再 push——此前无条件 push 产生第二条同文本消息（再刷新
+ * 才消失，条目6 稳定复现根因）。供终态合并、flush 分段定格与 watch 主动
+ * 消息共用。
+ * @param {{messages: any[]}} history @param {any} raw
+ */
+function mergeMessageById(history, raw) {
+  const normalized = normalizeMessage(raw);
+  const index = history.messages.findIndex((item) => item.id === normalized.id);
+  if (index >= 0) history.messages[index] = normalized;
+  else history.messages.push(normalized);
+  return normalized;
+}
+
+/**
  * @typedef {Object} StreamState
  * @property {string} genId
  * @property {string} cid
@@ -113,6 +138,8 @@ function normalizeMessage(raw) {
  * @property {boolean} textActive 正文流式进行中（打字光标依据）
  * @property {any[]} tools
  * @property {any[]} attachments 流中收到的附件元数据（media 事件；渲染代理消费 streamView.attachments）
+ * @property {any[]} flushed 已定格分段（flush 事件 → 独立 bot 行消息，真实行 id "m_<row>"）
+ * @property {Set<string>} flushedIds 已处理的 flush message_id（重放幂等键）
  * @property {any|null} statsLast 最后一条 stats 帧原始载荷（本轮生成累计 token 计数，终态随消息落地；无帧则 null）
  * @property {{message: string, fatal: boolean, code?: string}|null} lastNonFatalError
  * @property {boolean} failed 生成失败标记（model_not_multimodal 等）
@@ -178,7 +205,7 @@ export function createStore({ api, transport, t }) {
     bannerGone: false, // 流 404/过期横幅
     showReasoningDefault: false,
     userDisplayName: /** @type {string} */ (""), // 用户消息显示名（GET config；空回退 i18n USER）
-    streamingResponse: /** @type {boolean} */ (true), // GET config streaming_response（缺省/旧后端/mock → true）
+    streamingResponse: /** @type {boolean} */ (true), // GET config streaming_response（缺省/旧后端 → true）
     uiSettings: { ...UI_SETTINGS_DEFAULTS },
     lastError: /** @type {{kind: string, message: string}|null} */ (null),
   };
@@ -210,7 +237,7 @@ export function createStore({ api, transport, t }) {
      - 拉取：启动时 GET ui/settings 合并（宿主为准，含从
        User_head.png / LLM_head.png 回填的头像 data URL）；
      - 推送：updateUiSettings 防抖全量 POST，后端把头像 data URL
-       落盘为固定文件（新头像覆盖旧文件）。mock / 旧版后端无此
+       落盘为固定文件（新头像覆盖旧文件）。旧版后端无此
        端点 → 静默沿用本地设置。 */
 
   /** @returns {Promise<void>} 拉取宿主设置并合并（失败静默，本地不受影响）。 */
@@ -222,7 +249,7 @@ export function createStore({ api, transport, t }) {
         emit("ui");
       }
     } catch {
-      /* mock / 旧版后端无此端点 → 沿用本地设置 */
+      /* 旧版后端无此端点 → 沿用本地设置 */
     }
   }
 
@@ -233,14 +260,14 @@ export function createStore({ api, transport, t }) {
       if (config && typeof config.user_display_name === "string") {
         state.userDisplayName = config.user_display_name;
       }
-      // T3 非流式配置装载：streaming_response 缺省（旧后端/mock）或拉取异常 → 保持 true
+      // T3 非流式配置装载：streaming_response 缺省（旧后端）或拉取异常 → 保持 true
       const streaming = typeof config?.streaming_response === "boolean" ? config.streaming_response : true;
       if (streaming !== state.streamingResponse) {
         state.streamingResponse = streaming;
         emit("ui");
       }
     } catch {
-      /* mock / 旧版后端无此端点 → 沿用 i18n 默认 USER，streamingResponse 保持 true */
+      /* 旧版后端无此端点 → 沿用 i18n 默认 USER，streamingResponse 保持 true */
     }
   }
 
@@ -413,6 +440,37 @@ export function createStore({ api, transport, t }) {
         }
         break;
       }
+      case "flush": {
+        // 分段落库边界（v0.5.0 条目7 契约）：当前流式占位定格为已完成消息并
+        // 改用真实历史行 id（与 done.message_id 同源），随后 text_delta 归入
+        // 新占位——live 视图按 flush 切气泡，与刷新后「N 段 = N 行历史」逐段
+        // 对齐。SSE 重订阅从 seq=0 全量重放会重复送达 flush——仿 media 的
+        // file_id 查重模式按 message_id 幂等处理（onStreamReset 清空后由重放
+        // 重建）；flush 非终态（sse 层 TERMINAL_TYPES 无需包含）
+        const messageId = String(data.message_id ?? "");
+        if (!messageId || stream.flushedIds.has(messageId)) break;
+        stream.flushedIds.add(messageId);
+        stream.flushed.push(normalizeMessage({
+          id: messageId,
+          role: "assistant",
+          ts: new Date().toISOString(),
+          text: stream.text,
+          reasoning: stream.reasoning ? { content: stream.reasoning } : null,
+          tools: stream.tools.map((tool) => ({ ...tool })),
+          attachments: (stream.attachments ?? []).map((item) => ({ ...item })),
+        }));
+        // 积累态清零：后续 text/reasoning/tool/media 归入新占位。stats 不清
+        //（last_agent_stats 贯穿整次生成，done.usage 仍来自最后一帧；分段落库
+        // 口径 agent_stats 绑定首个落库行，前端按会话累计聚合不双计）
+        stream.text = "";
+        stream.reasoning = "";
+        stream.tools = [];
+        stream.attachments = [];
+        stream.textActive = false;
+        stream.reasoningActive = false;
+        emit("stream");
+        break;
+      }
       case "stats": {
         // 上下文统计（契约 SSE stats 事件）：按 cid 写入并保留到下次生成（终态
         // 不清理）；原始计数另存 stream.statsLast（终态随消息落地），并打
@@ -454,9 +512,23 @@ export function createStore({ api, transport, t }) {
     markStatsLive(stream.cid, false);
     const message = streamToMessage(stream, terminalType, terminalData);
     const history = ensureHistory(stream.cid);
-    // 替换本地占位：移除此前插入的流式占位（若有），追加正式消息
+    // 替换本地占位：移除此前插入的流式占位（若有）
     history.messages = history.messages.filter((item) => item.id !== `stream:${genId}`);
-    history.messages.push(normalizeMessage(message));
+    // flush 定格分段（v0.5.0 条目7）：分段生成 = N-1 个 flush，各段已按真实
+    // 行 id 落库——终态时并入历史；刷新恢复场景与页1历史行 id 碰撞 → 原位替换
+    for (const segment of stream.flushed) mergeMessageById(history, segment);
+    // 终态消息幂等合并（v0.5.0 条目6）：done.message_id 与历史行 id 精确相等，
+    // 碰撞即原位替换——修复「回复生成时刷新，回复完毕后出现两个回复」（历史
+    // 分页与 SSE 全量重放两条通道各下发一次同一内容）。stopped/error 用
+    // localId 无碰撞，行为不变。空正文 done（done.message_id 为随机兜底、
+    // 无库行）不再 push 空气泡
+    const hasContent = Boolean(message.text)
+      || (Array.isArray(message.attachments) && message.attachments.length > 0)
+      || (Array.isArray(message.tools) && message.tools.length > 0)
+      || Boolean(message.reasoning);
+    if (terminalType !== "done" || hasContent) {
+      mergeMessageById(history, message);
+    }
     state.bannerGone = false;
     emit("messages");
     emit("conversations"); // busy 解除 + updated_at 变化
@@ -478,6 +550,9 @@ export function createStore({ api, transport, t }) {
     streamsByGen.delete(genId);
     const history = ensureHistory(cid);
     history.messages = history.messages.filter((item) => item.id !== `stream:${genId}`);
+    // 已 flush 的分段已按真实行 id 落库（流丢失只影响末段）：并入历史保持
+    // 可见，幂等合并与刷新后的页1整页替换同构
+    for (const segment of stream.flushed ?? []) mergeMessageById(history, segment);
     emit("messages");
     return cid;
   }
@@ -548,6 +623,10 @@ export function createStore({ api, transport, t }) {
     stream.reasoning = "";
     stream.tools = [];
     stream.attachments = [];
+    // flush 定格分段同样由重放重建（重放事件流里 flush 会重新送达并再次
+    // 写入 flushed；不清空会被旧分段 + 重放分段双份占据）
+    stream.flushed = [];
+    stream.flushedIds = new Set();
     stream.lastNonFatalError = null;
     stream.reasoningActive = false;
     stream.textActive = false;
@@ -565,6 +644,38 @@ export function createStore({ api, transport, t }) {
     onGone: onStreamGone,
     onReset: onStreamReset,
   });
+
+  /* ── 主动消息 watch 订阅（v0.5.0 条目4：GET watch 全 cid 多路复用） ── */
+
+  /**
+   * watch_message 事件落地：按 cid 渲染为独立 assistant 消息（role=assistant，
+   * 现有 buildMessage 直接可渲染）。仅当前会话直接并入历史（消息 id 幂等合并
+   * ——重连后服务端从 seq=0 重放缓冲会重复送达同一条消息，w_ 本地 id 对同一
+   * 消息稳定，原地替换去重）；其余会话待切换时经 loadHistory 页1拉到落库行
+   * （页1整页替换自愈）。每次事件都刷新会话列表（updated_at 排序/busy 徽标）。
+   * @param {{eventType?: string, parsed?: any}} payload
+   */
+  function onWatchPayload(payload) {
+    const type = String(payload?.eventType || "message");
+    if (type !== "watch_message") return; // ping/未知类型忽略
+    const data = payload?.parsed;
+    if (!data || typeof data !== "object") return;
+    const raw = data.message;
+    const cid = String(data.cid ?? "");
+    if (!raw || typeof raw !== "object" || !cid) return;
+    refreshConversationsSoon();
+    if (cid !== state.currentCid) return;
+    const entry = ensureHistory(cid);
+    mergeMessageById(entry, raw);
+    emit("messages");
+  }
+
+  const watch = createWatchManager(transport, { onMessage: onWatchPayload });
+
+  /** 启动/恢复主动消息 watch（幂等；降级模式无 SSE 通道不订阅）。 */
+  function ensureWatch() {
+    if (state.streamAvailable) watch.ensure();
+  }
 
   /* ── 历史与数据装载 ─────────────────────────────────── */
 
@@ -709,6 +820,8 @@ export function createStore({ api, transport, t }) {
       textActive: false,
       tools: [],
       attachments: [],
+      flushed: [],
+      flushedIds: new Set(),
       statsLast: null,
       lastNonFatalError: null,
       failed: false,
@@ -954,6 +1067,8 @@ export function createStore({ api, transport, t }) {
         textActive: false,
         tools: [],
         attachments: [],
+        flushed: [],
+        flushedIds: new Set(),
         statsLast: null,
         lastNonFatalError: null,
         failed: false,
@@ -1125,6 +1240,14 @@ export function createStore({ api, transport, t }) {
     }
     // 流式占位：动态合成（消息列表里的占位仅保证顺序位置）
     const placeholderIndex = base.findIndex((item) => item.id === `stream:${genId}`);
+    // flush 定格分段（v0.5.0 条目7）：live 视图按 flush 切气泡，与刷新后
+    // 「N 段 = N 行历史」逐段对齐。页1历史已含同 id 行时（刷新恢复的重放
+    // 窗口）跳过该分段的 live 渲染——base 行在场，避免同段双份；终态按 id
+    // 幂等合并自愈
+    const baseIds = new Set(base.map((item) => item.id));
+    const flushedViews = stream.flushed
+      .filter((segment) => !baseIds.has(segment.id))
+      .map((segment) => ({ ...segment }));
     const streamView = {
       id: `stream:${genId}`,
       role: "assistant",
@@ -1143,9 +1266,12 @@ export function createStore({ api, transport, t }) {
     if (placeholderIndex >= 0) {
       const copy = base.map((item) => ({ ...item }));
       copy[placeholderIndex] = streamView;
-      return [...copy.slice(0, placeholderIndex), ...queued, ...copy.slice(placeholderIndex)];
+      // flushed 定格分段先于合并队列（评审修正）：分段是本轮生成已产出的
+      // bot 内容，队列气泡保持紧邻流式占位（T1 合并语义：下一轮发送时队列
+      // 在占位之前合并发出），否则排队用户消息会显示在早于它的 bot 分段之前
+      return [...copy.slice(0, placeholderIndex), ...flushedViews, ...queued, ...copy.slice(placeholderIndex)];
     }
-    return [...base.map((item) => ({ ...item })), ...queued, streamView];
+    return [...base.map((item) => ({ ...item })), ...flushedViews, ...queued, streamView];
   }
 
   /* ── i18n 便捷（带 {var} 格式化） ───────────────────── */
@@ -1182,6 +1308,9 @@ export function createStore({ api, transport, t }) {
         ? stored
         : state.conversations[0]?.cid ?? null;
       if (initial) await switchConversation(initial);
+      // 主动消息实时上屏（v0.5.0 条目4）：一条 watch 连接收全部会话（幂等；
+      // 登录后 loadData 会再次进入 loadInitial，ensure 自身短路）
+      ensureWatch();
     },
     switchConversation,
     createConversation,
@@ -1205,6 +1334,7 @@ export function createStore({ api, transport, t }) {
       };
     },
     ping,
+    ensureWatch,
     setConn,
     currentHistory,
     viewMessages,

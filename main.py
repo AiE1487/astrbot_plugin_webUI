@@ -20,7 +20,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
-from .core import attachment_service, chat_service, pipeline_bridge
+from .core import attachment_service, chat_service, pipeline_bridge, watch_service
 from .core.routes import PLUGIN_NAME, register_routes
 from .core.standalone import start as standalone_start, stop as standalone_stop
 
@@ -138,7 +138,7 @@ class WebUIPlugin(Star):
         pipeline_bridge.apply_sender_identity(self, event)
 
     async def terminate(self) -> None:
-        """插件被停用/重载/卸载时调用：清理孤儿清理任务、全部生成任务与自持资源。"""
+        """插件被停用/重载/卸载时调用：清理孤儿清理任务、全部生成任务、watch 订阅与自持资源。"""
         try:
             await attachment_service.stop_orphan_cleanup()
         except Exception:
@@ -147,6 +147,12 @@ class WebUIPlugin(Star):
             await chat_service.shutdown()
         except Exception:
             logger.exception("[webui] 生成任务清理失败")
+        try:
+            # watch 队列无空闲超时保护（gen 排水的 120s 超时不覆盖被动通道）：
+            # 重载后残留会把宿主 put_back_queue 逼向满队 await，阻塞主动投递方
+            await watch_service.shutdown_all()
+        except Exception:
+            logger.exception("[webui] watch 订阅清理失败")
         if self._standalone_runner is not None:
             try:
                 await standalone_stop(self._standalone_runner)

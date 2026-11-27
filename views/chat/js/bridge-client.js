@@ -1,19 +1,22 @@
 /**
  * bridge-client.js — 前端唯一传输层入口（计划 §4 / 契约「前端实现约定」）。
  *
- * 四种模式，按优先级探测：
- *   1. mock       —— URL ?mock=1 强制（本机视觉验收唯一途径）。
- *   2. bridge     —— 宿主注入 window.AstrBotPluginView（旧名 AstrBotPluginPage 兼容），
+ * 三种模式，按优先级探测：
+ *   1. bridge     —— 宿主注入 window.AstrBotPluginView（旧名 AstrBotPluginPage 兼容），
  *                    health 探测通过即用。
- *   3. fallback   —— 注入 SDK 缺失/401 时，自研 postMessage 客户端直接与父页面
+ *   2. fallback   —— 注入 SDK 缺失/401 时，自研 postMessage 客户端直接与父页面
  *                    （Dashboard PluginViewPage）握手。协议与 AstrBot v4.29.4
  *                    astrbot/dashboard/plugin_page_bridge.js 完全一致
  *                    （channel "astrbot-plugin-page"；action: api:get / api:post /
  *                    files:upload / files:download / sse:subscribe / sse:unsubscribe），
  *                    含 SSE 通道。方案参考 NoelOrin/astrbot_plugin_webchat（MIT），
  *                    README 已注明借鉴来源。
- *   4. standalone —— 顶层窗口（独立端口页）：同款 endpoint 直挂 /api/<endpoint>，
+ *   3. standalone —— 顶层窗口（独立端口页）：同款 endpoint 直挂 /api/<endpoint>，
  *                    POST /api/login 换 token，全部请求带 Bearer（GET 亦可用 ?token=）。
+ *
+ * 全部探测失败（网络不可达/父页面无协议等）→ 抛 TransportError：调用方
+ * （app.js boot）在加载屏渲染「加载不成功，请刷新后重试」错误态（v0.4.1
+ * 条目5 移除 mock 演示模式后的统一失败出口，不再回退假数据兜底）。
  *
  * 若 fallback 连上了父页面但父页面不支持 SSE 通道（sse:subscribe 失败），传输层
  * 保持 REST 可用并置 streamSupported=false —— UI 顶部出现「流式不可用」降级横幅，
@@ -25,8 +28,6 @@
  * - endpoint 一律为插件内相对路径，不以 / 开头（契约）。
  * - 端点由后端逐条精确注册，动态段 <name> 只匹配单段（勿拼多级路径）。
  */
-
-import { createMockTransport } from "./mock.js";
 
 /** 与 metadata.yaml version 保持一致（加载屏/侧栏脚注显示用）。 */
 export const PLUGIN_NAME = "astrbot_plugin_webui";
@@ -98,7 +99,7 @@ export const safeStorage = {
   },
 };
 
-/* ── i18n：bridge.t 优先；fallback/standalone/mock 用内置字典 ── */
+/* ── i18n：bridge.t 优先；fallback/standalone 用内置字典 ── */
 /* 与 .astrbot-plugin/i18n/zh-CN.json、en-US.json 的 views.chat 键保持一致。 */
 
 const TRANSLATIONS = {
@@ -113,7 +114,6 @@ const TRANSLATIONS = {
     "conn.offline": "离线",
     "banner.reconnecting": "与后端的连接中断，正在自动重连…",
     "banner.streamUnavailable": "流式不可用：回复将在生成完成后经历史刷新显示",
-    "banner.mock": "演示模式（mock）：当前数据为本地假数据，不影响真实宿主",
     "banner.gone": "生成流已失效（会话已结束或缓冲过期），已停止恢复",
     "persona.label": "PERSONA · 人格",
     "persona.hint": "选择人格将新建一个绑定该人格的会话",
@@ -149,6 +149,7 @@ const TRANSLATIONS = {
     "msg.usage": "TOKENS {out}/{total}",
     "attach.truncated": "已截断",
     "tools.tag": "TOOL_CALL",
+    "tools.groupTitle": "TOOL_CALLS · 工具调用",
     "tools.args": "ARGS · 参数",
     "tools.result": "RESULT · 结果",
     "tools.running": "RUNNING · 执行中",
@@ -184,6 +185,8 @@ const TRANSLATIONS = {
     "error.streamUnavailable": "流式不可用",
     "error.subscribeGone": "生成流不存在或已过期",
     "error.pollTimeout": "等待回复超时：生成可能仍在进行，稍后刷新查看",
+    "error.transportUnavailable": "加载不成功，请刷新后重试",
+    "error.refresh": "刷新重试",
     "login.title": "独立端口访问",
     "login.hint": "已配置访问授权码",
     "login.placeholder": "访问密码",
@@ -192,6 +195,7 @@ const TRANSLATIONS = {
     "login.failed": "密码错误或服务不可用",
     "login.locked": "错误次数过多，请 60 秒后再试",
     "lightbox.download": "下载原图",
+    "lightbox.downloadFile": "下载文件",
     "lightbox.previewOnly": "内嵌模式受沙箱限制，仅显示缩略预览",
     "rail.label": "SESSION",
     "toast.deleted": "会话已删除",
@@ -228,7 +232,6 @@ const TRANSLATIONS = {
     "conn.offline": "Offline",
     "banner.reconnecting": "Connection to backend lost, reconnecting…",
     "banner.streamUnavailable": "Streaming unavailable: replies will appear via history refresh after completion",
-    "banner.mock": "Demo mode (mock): data is local fake data and never touches a real host",
     "banner.gone": "Generation stream expired (finished or buffer TTL passed); recovery stopped",
     "persona.label": "PERSONA",
     "persona.hint": "Picking a persona opens a new conversation bound to it",
@@ -264,6 +267,7 @@ const TRANSLATIONS = {
     "msg.usage": "TOKENS {out}/{total}",
     "attach.truncated": "Truncated",
     "tools.tag": "TOOL_CALL",
+    "tools.groupTitle": "TOOL_CALLS",
     "tools.args": "ARGS",
     "tools.result": "RESULT",
     "tools.running": "RUNNING",
@@ -299,6 +303,8 @@ const TRANSLATIONS = {
     "error.streamUnavailable": "Streaming unavailable",
     "error.subscribeGone": "Generation stream not found or expired",
     "error.pollTimeout": "Timed out waiting for the reply; it may still be generating — refresh later",
+    "error.transportUnavailable": "Failed to load. Please refresh and try again.",
+    "error.refresh": "Refresh & retry",
     "login.title": "Standalone access",
     "login.hint": "An access authorization code has been configured",
     "login.placeholder": "Access password",
@@ -307,6 +313,7 @@ const TRANSLATIONS = {
     "login.failed": "Wrong password or service unavailable",
     "login.locked": "Too many attempts; wait 60 seconds",
     "lightbox.download": "Download original",
+    "lightbox.downloadFile": "Download file",
     "lightbox.previewOnly": "Embedded mode is sandboxed; only the preview is shown",
     "rail.label": "SESSION",
     "toast.deleted": "Conversation deleted",
@@ -338,6 +345,18 @@ function lookupDict(locale, key) {
   const dict = TRANSLATIONS[locale];
   if (dict && dict[key] !== undefined && dict[key] !== null) return String(dict[key]);
   return undefined;
+}
+
+/**
+ * 传输层就绪前的 i18n 查询（v0.5.0 条目5 boot 失败态渲染用）：按浏览器语言
+ * 直接查内置字典，不依赖 transport——initTransport 失败时 transport 不存在，
+ * app.js 的本地 t 兜底只能回退硬编码文案，中英文案无从切换。
+ * @param {string} key @param {string} fallback
+ */
+export function lookupLocaleText(key, fallback) {
+  return lookupDict(guessLocale(), key)
+    ?? lookupDict("zh-CN", key)
+    ?? (fallback !== "" ? fallback : key);
 }
 
 /* ── 工具 ─────────────────────────────────────────────── */
@@ -903,12 +922,12 @@ const controllerBySub = new Map();
 /* ══ 模式探测主入口 ═════════════════════════════════════ */
 
 /**
- * 统一传输对象在四种模式下暴露同款接口：
+ * 统一传输对象在三种模式下暴露同款接口：
  *   ready/getLocale/onContext/apiGet/apiPost/upload/download/mediaUrl?/
  *   subscribeSSE/unsubscribeSSE/t/mode/version/streamSupported
  *
  * @typedef {Object} Transport
- * @property {"bridge"|"fallback"|"standalone"|"mock"} mode
+ * @property {"bridge"|"fallback"|"standalone"} mode
  * @property {string} version
  * @property {boolean} streamSupported
  * @property {boolean} needsLogin standalone 且未通过鉴权时 true
@@ -919,7 +938,7 @@ const controllerBySub = new Map();
  * @property {(endpoint: string, params?: Record<string, any>) => Promise<any>} apiGet
  * @property {(endpoint: string, body?: any) => Promise<any>} apiPost
  * @property {(endpoint: string, file: File, onProgress?: (p: {loaded: number, total: number}) => void) => Promise<any>} upload
- *           bridge/fallback 协议无进度事件（onProgress 不会被调用）；standalone 为 XHR 真进度；mock 为模拟进度
+ *           bridge/fallback 协议无进度事件（onProgress 不会被调用）；standalone 为 XHR 真进度
  * @property {(endpoint: string, params?: Record<string, any>, filename?: string) => Promise<any>} download
  * @property {(endpoint: string, params?: Record<string, any>) => string} [mediaUrl]
  * @property {(endpoint: string, handlers: any, params?: Record<string, any>) => Promise<string>} subscribeSSE
@@ -929,13 +948,11 @@ const controllerBySub = new Map();
  */
 
 /**
- * 探测并返回传输对象。任何一条路失败都会落到下一级，最终保证返回可用 transport
- * （全部失败 → mock，保证 UI 永远可渲染）。
- * @param {{forceMock?: boolean, onProgress?: (pct: number, labelKey: string) => void}} [options]
+ * 探测并返回传输对象。任何一条路失败都会落到下一级；全部失败时抛
+ * TransportError（v0.5.0 条目5 移除 mock 假数据兜底：不再「保证 UI 永远可
+ * 渲染」，由调用方在加载屏渲染「加载不成功，请刷新后重试」错误态）。
  */
-export async function initTransport(options = {}) {
-  const { forceMock } = options;
-
+export async function initTransport() {
   const makeT = (inner) => {
     /** @type {Transport["t"]} */
     const t = (key, fallback = "") => {
@@ -959,7 +976,7 @@ export async function initTransport(options = {}) {
   let transport = null;
 
   /* 1) bridge：注入 SDK 存在且 health 探测通过 */
-  if (!forceMock) {
+  {
     const injected = /** @type {any} */ (window).AstrBotPluginView
       || /** @type {any} */ (window).AstrBotPluginPage;
     if (injected && typeof injected.ready === "function") {
@@ -978,7 +995,7 @@ export async function initTransport(options = {}) {
   }
 
   /* 2) fallback：iframe 内无可用 SDK → 自研 postMessage 客户端 */
-  if (!forceMock && !transport && !isTopLevel()) {
+  if (!transport && !isTopLevel()) {
     const client = createPostMessageBridge(window);
     const context = await client.waitContext(HANDSHAKE_TIMEOUT);
     if (context) {
@@ -996,7 +1013,7 @@ export async function initTransport(options = {}) {
   /* 3) standalone：顶层窗口直连独立端口 */
   /** @type {boolean} */
   let needsLogin = false;
-  if (!forceMock && !transport && isTopLevel()) {
+  if (!transport && isTopLevel()) {
     const client = createStandaloneTransport();
     try {
       const result = await client.probe();
@@ -1007,13 +1024,14 @@ export async function initTransport(options = {}) {
         transport = wrapStandalone(client, result.data);
       }
     } catch {
-      transport = null; // 网络不可达（本机直接开 index.html 预览）→ mock
+      transport = null; // 网络不可达（本机直接开 index.html）→ 落到错误出口
     }
   }
 
-  /* 4) mock：?mock=1 或全部探测失败 */
+  /* 全部探测失败：抛 TransportError（v0.5.0 条目5 移除 mock 兜底，由 app.js
+     boot 在加载屏渲染「加载不成功，请刷新后重试」错误态） */
   if (!transport) {
-    transport = createMockTransport();
+    throw new TransportError("no transport available: all probes failed (bridge/fallback/standalone)");
   }
 
   const t = makeT(/** @type {any} */ (transport).t);

@@ -5,14 +5,30 @@
     "desc": "Provides a SillyTavern-style chat view inside AstrBot WebUI with persona selection, streaming replies, reasoning & tool-call display and attachments, via an embedded Plugin View and a standalone port page. Talks to the provider directly and manages personas/history itself."
   },
   "config": {
-    "standalone_enabled": { "description": "Enable standalone port page" },
-    "standalone_port": { "description": "Standalone port" },
-    "standalone_password": { "description": "Standalone access password" },
-    "max_concurrent_generations": { "description": "Max concurrent generations" },
-    "upload_image_max_mb": { "description": "Image upload limit (MB)" },
-    "upload_text_max_kb": { "description": "Text attachment limit (KB)" },
-    "show_reasoning_default": { "description": "Expand reasoning blocks by default" },
-    "attachment_text_whitelist": { "description": "Text attachment extension whitelist" }
+    "standalone_enabled": {
+      "description": "Enable standalone port page"
+    },
+    "standalone_port": {
+      "description": "Standalone port"
+    },
+    "standalone_password": {
+      "description": "Standalone access password"
+    },
+    "max_concurrent_generations": {
+      "description": "Max concurrent generations"
+    },
+    "upload_image_max_mb": {
+      "description": "Image upload limit (MB)"
+    },
+    "upload_text_max_kb": {
+      "description": "Text attachment limit (KB)"
+    },
+    "show_reasoning_default": {
+      "description": "Expand reasoning blocks by default"
+    },
+    "attachment_text_whitelist": {
+      "description": "Text attachment extension whitelist"
+    }
   },
   "views": {
     "chat": {
@@ -26,7 +42,6 @@
       "conn.offline": "Offline",
       "banner.reconnecting": "Connection to backend lost, reconnecting…",
       "banner.streamUnavailable": "Streaming unavailable: replies will appear via history refresh after completion",
-      "banner.mock": "Demo mode (mock): data is local fake data and never touches a real host",
       "banner.gone": "Generation stream expired (finished or buffer TTL passed); recovery stopped",
       "persona.label": "PERSONA",
       "persona.hint": "Picking a persona opens a new conversation bound to it",
@@ -62,6 +77,7 @@
       "msg.usage": "TOKENS {out}/{total}",
       "attach.truncated": "Truncated",
       "tools.tag": "TOOL_CALL",
+      "tools.groupTitle": "TOOL_CALLS",
       "tools.args": "ARGS",
       "tools.result": "RESULT",
       "tools.running": "RUNNING",
@@ -97,6 +113,8 @@
       "error.streamUnavailable": "Streaming unavailable",
       "error.subscribeGone": "Generation stream not found or expired",
       "error.pollTimeout": "Timed out waiting for the reply; it may still be generating — refresh later",
+      "error.transportUnavailable": "Failed to load. Please refresh and try again.",
+      "error.refresh": "Refresh & retry",
       "login.title": "Standalone access",
       "login.hint": "An access authorization code has been configured",
       "login.placeholder": "Access password",
@@ -105,6 +123,7 @@
       "login.failed": "Wrong password or service unavailable",
       "login.locked": "Too many attempts; wait 60 seconds",
       "lightbox.download": "Download original",
+      "lightbox.downloadFile": "Download file",
       "lightbox.previewOnly": "Embedded mode is sandboxed; only the preview is shown",
       "rail.label": "SESSION",
       "toast.deleted": "Conversation deleted",

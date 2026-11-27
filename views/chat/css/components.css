@@ -760,6 +760,73 @@
   display: flex;
 }
 
+/* 工具调用组（v0.5.0 条目2 组级折叠）：一条消息的全部调用收进一个折叠组，
+   折叠时仅显示组头（不再逐条罗列头部行），展开后内部为各工具面板。 */
+.tool-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tool-group .tg-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line-border);
+  border-radius: var(--radius);
+  color: var(--text-caption);
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+
+.tool-group .tg-head:hover {
+  background: var(--accent-10);
+}
+
+/* 组头标题沿用等宽全大写标签样式（§6.3），计数与箭头弱化为次要色 */
+.tool-group .tg-title {
+  font-family: var(--font-mono-tag);
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--accent);
+  flex: none;
+}
+
+.tool-group .tg-state {
+  font-family: var(--font-mono-tag);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  flex: none;
+}
+
+.tool-group .tg-chevron {
+  margin-left: auto;
+  color: var(--text-secondary);
+  transition: transform var(--t-fast) var(--ease-out);
+  flex: none;
+}
+
+.tool-group.is-open .tg-chevron {
+  transform: rotate(180deg);
+}
+
+.tool-group .tg-body {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.tool-group.is-open .tg-body {
+  display: flex;
+}
+
 .tool-panel .tp-section-label {
   font-family: var(--font-mono-tag);
   font-size: 8px;

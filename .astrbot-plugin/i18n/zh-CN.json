@@ -5,14 +5,30 @@
     "desc": "在 AstrBot WebUI 中提供类 SillyTavern（酒馆）风格的对话视图 —— 人格选择、流式回复、思考与工具调用展示、附件对话；Dashboard 内嵌视图与独立端口页双入口，单用户共享会话池。"
   },
   "config": {
-    "standalone_enabled": { "description": "启用独立端口页" },
-    "standalone_port": { "description": "独立端口（默认 6186）" },
-    "standalone_password": { "description": "独立端口访问密码（留空则仅允许 127.0.0.1）" },
-    "max_concurrent_generations": { "description": "全局并发生成上限" },
-    "upload_image_max_mb": { "description": "单张图片上传上限（MB）" },
-    "upload_text_max_kb": { "description": "文本附件注入上限（KB）" },
-    "show_reasoning_default": { "description": "思考内容默认展开" },
-    "attachment_text_whitelist": { "description": "文本附件后缀白名单" }
+    "standalone_enabled": {
+      "description": "启用独立端口页"
+    },
+    "standalone_port": {
+      "description": "独立端口（默认 6186）"
+    },
+    "standalone_password": {
+      "description": "独立端口访问密码（留空则仅允许 127.0.0.1）"
+    },
+    "max_concurrent_generations": {
+      "description": "全局并发生成上限"
+    },
+    "upload_image_max_mb": {
+      "description": "单张图片上传上限（MB）"
+    },
+    "upload_text_max_kb": {
+      "description": "文本附件注入上限（KB）"
+    },
+    "show_reasoning_default": {
+      "description": "思考内容默认展开"
+    },
+    "attachment_text_whitelist": {
+      "description": "文本附件后缀白名单"
+    }
   },
   "views": {
     "chat": {
@@ -26,7 +42,6 @@
       "conn.offline": "离线",
       "banner.reconnecting": "与后端的连接中断，正在自动重连…",
       "banner.streamUnavailable": "流式不可用：回复将在生成完成后经历史刷新显示",
-      "banner.mock": "演示模式（mock）：当前数据为本地假数据，不影响真实宿主",
       "banner.gone": "生成流已失效（会话已结束或缓冲过期），已停止恢复",
       "persona.label": "PERSONA · 人格",
       "persona.hint": "选择人格将新建一个绑定该人格的会话",
@@ -62,6 +77,7 @@
       "msg.usage": "TOKENS {out}/{total}",
       "attach.truncated": "已截断",
       "tools.tag": "TOOL_CALL",
+      "tools.groupTitle": "TOOL_CALLS · 工具调用",
       "tools.args": "ARGS · 参数",
       "tools.result": "RESULT · 结果",
       "tools.running": "RUNNING · 执行中",
@@ -97,6 +113,8 @@
       "error.streamUnavailable": "流式不可用",
       "error.subscribeGone": "生成流不存在或已过期",
       "error.pollTimeout": "等待回复超时：生成可能仍在进行，稍后刷新查看",
+      "error.transportUnavailable": "加载不成功，请刷新后重试",
+      "error.refresh": "刷新重试",
       "login.title": "独立端口访问",
       "login.hint": "已配置访问授权码",
       "login.placeholder": "访问密码",
@@ -105,6 +123,7 @@
       "login.failed": "密码错误或服务不可用",
       "login.locked": "错误次数过多，请 60 秒后再试",
       "lightbox.download": "下载原图",
+      "lightbox.downloadFile": "下载文件",
       "lightbox.previewOnly": "内嵌模式受沙箱限制，仅显示缩略预览",
       "rail.label": "SESSION",
       "toast.deleted": "会话已删除",

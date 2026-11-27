@@ -1,7 +1,8 @@
 """stub ``astrbot.core.platform.sources.webchat.webchat_queue_mgr``：webchat 队列桩。
 
 按宿主 webchat_queue_mgr.py 同名单例的最小形状复刻（get_or_create_queue /
-get_or_create_back_queue / put_back_queue / remove_back_queue / remove_queues）；
+get_or_create_back_queue / put_back_queue / remove_back_queue / remove_queues /
+list_back_request_ids）；
 **不实现 set_listener 消费循环**（桩宿主无 webchat 适配器）——测试可通过
 ``back_queues[gen_id]`` 手工投递载荷驱动排水翻译（第三步收敛用）。
 """
@@ -65,6 +66,10 @@ class WebChatQueueMgr:
         self._conversation_back_requests.pop(conversation_id, None)
         self.queues.pop(conversation_id, None)
         self._queue_close_events.pop(conversation_id, None)
+
+    def list_back_request_ids(self, conversation_id: str) -> list[str]:
+        """该会话全部活跃 back_queue request_id（宿主 :121-123 同款，返回副本）。"""
+        return list(self._conversation_back_requests.get(conversation_id, set()))
 
     def has_queue(self, conversation_id: str) -> bool:
         return conversation_id in self.queues

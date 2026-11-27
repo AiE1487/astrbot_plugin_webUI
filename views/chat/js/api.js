@@ -52,7 +52,7 @@ export function normalizeError(error) {
       cause: error,
     });
   }
-  // 兼容带 HTTP 元数据的普通 Error / plain object（如 mock 层）
+  // 兼容带 HTTP 元数据的普通 Error / plain object
   if (error && typeof error === "object" && typeof /** @type {any} */ (error).status === "number") {
     const anyError = /** @type {any} */ (error);
     return new ApiError(String(anyError.message ?? anyError.error ?? "request failed"), {
@@ -217,7 +217,7 @@ export function createApi(transport) {
   /**
    * POST upload（multipart 字段名 file，单文件）→ 附件元数据。
    * 413 payload_too_large / 415 unsupported_media_type 由 ApiError.slug 区分。
-   * onProgress 仅 standalone（XHR 真进度）与 mock（模拟进度）会回调；
+   * onProgress 仅 standalone（XHR 真进度）会回调；
    * bridge/fallback 协议无进度事件，回调不会触发（UI 走不确定态）。
    * @param {File} file
    * @param {((p: {loaded: number, total: number}) => void) | undefined} [onProgress]
@@ -253,7 +253,7 @@ export function createApi(transport) {
 
   /**
    * GET ui/settings → {settings} —— 宿主侧持久化的界面设置（头像字段由
-   * User_head/LLM_head.png 回填 data URL）。mock / 旧版后端无此端点时抛
+   * User_head/LLM_head.png 回填 data URL）。旧版后端无此端点时抛
    * ApiError(404)，调用方按「沿用本地设置」降级处理。
    * @returns {Promise<Record<string, any> | null>}
    */
@@ -286,7 +286,7 @@ export function createApi(transport) {
    * GET config → {user_display_name, streaming_response} —— 插件展示配置
    * （用户消息显示名 + 非流式开关；streaming_response 为 T3 新增可选字段，
    * 旧版后端缺省，调用方按 boolean 缺省 true 处理）。
-   * mock / 旧版后端无此端点时抛 ApiError(404)，调用方按「沿用默认 USER」降级。
+   * 旧版后端无此端点时抛 ApiError(404)，调用方按「沿用默认 USER」降级。
    * @returns {Promise<{user_display_name: string, streaming_response?: boolean} | null>}
    */
   async function getConfig() {

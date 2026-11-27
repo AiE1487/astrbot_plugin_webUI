@@ -16,6 +16,7 @@
     POST   send                      {cid, text, file_ids[]} -> {gen_id}；409 见契约
     POST   stop/<gen_id>             中止生成（先落终态 stopped 再优雅中止）
     GET    stream/<gen_id>           SSE（bridge.subscribeSSE；seq=0 全量重放 -> 实时）
+    GET    watch                     主动消息实时上屏 SSE（ws_sub_ 被动通道，全 cid 多路复用）
     POST   upload                    multipart 单文件 -> 附件元数据；413/415 见契约
     GET    files/<file_id>           原文件（file_response，经索引定位）
     GET    ui/settings               界面设置全量（头像 data URL 由 User_head/LLM_head.png 回填）
@@ -51,7 +52,16 @@ from astrbot.api.web import (
     stream_response,
 )
 
-from . import attachment_service, chat_service, conversation_service, persona_service, pipeline_bridge, sse, uistore
+from . import (
+    attachment_service,
+    chat_service,
+    conversation_service,
+    persona_service,
+    pipeline_bridge,
+    sse,
+    uistore,
+    watch_service,
+)
 
 PLUGIN_NAME = "astrbot_plugin_webui"
 
@@ -199,6 +209,7 @@ def register_routes(plugin: Star) -> None:
     _reg("send", ["POST"], "发送消息并创建流式生成任务", handle_send)
     _reg("stop/<gen_id>", ["POST"], "中止生成任务", handle_stop)
     _reg("stream/<gen_id>", ["GET"], "SSE 订阅（全量重放 + 实时）", handle_stream)
+    _reg("watch", ["GET"], "主动消息实时上屏 SSE（ws_sub_ 被动通道多路复用）", handle_watch)
     _reg("upload", ["POST"], "上传单个附件（multipart 字段名 file）", handle_upload)
     _reg("files/<file_id>", ["GET"], "获取附件原文件", handle_files)
     _reg("ui/settings", ["GET"], "读取界面设置（头像由固定头像文件回填）", handle_get_ui_settings)
@@ -511,6 +522,61 @@ async def handle_stream(plugin: Star, gen_id: str):
                 except (asyncio.CancelledError, StopAsyncIteration):
                     pass
             await agen.aclose()
+
+    return stream_response(
+        _frame_source(),
+        content_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@_endpoint
+async def handle_watch(plugin: Star):
+    """GET watch —— 主动消息实时上屏 SSE（v0.5.0 条目4，ws_sub_ 被动通道）。
+
+    为插件命名空间的**全部会话**惰性建被动 watch（每 cid 一个 ws_sub_webui_ 队列
+    + 消费 task，watch_service.WatchStream 会话池周期刷新补建新会话），帧载荷带
+    cid 多路复用到本连接；每条主动消息（宿主每次独立 send 恰一帧 complete 为边
+    界）emit 一个 ``watch_message`` 事件，前端按 cid 渲染为独立 assistant 消息。
+    生成中会话的主动帧不进 watch（适配器只投非 ws_sub_ 流队列，webchat_adapter.py
+    实源），生成结束后的主动消息才走 watch——与生成排水天然互不干扰，也不占用
+    single-flight 生成位。
+
+    断开路径以**服务端生成器关闭**为准：finally -> ``WatchStream.stop()`` ->
+    cancel 全部消费 task -> remove_back_queue（每个 watch 自己的 request_id，
+    绝不触碰 gen_id 队列）。空闲 ping 与 handle_stream 同款。
+    """
+
+    async def _frame_source():
+        stream = watch_service.WatchStream(plugin.context, plugin.data_dir())
+        await stream.start()
+        agen = watch_service.iter_watch_events(stream)
+        pending = None
+        try:
+            # 注意不能用 wait_for(__anext__)：超时会取消挂起的 __anext__ 并把
+            # CancelledError 注入底层生成器（同 handle_stream 的注释）
+            while True:
+                if pending is None:
+                    pending = asyncio.ensure_future(agen.__anext__())
+                done, _ = await asyncio.wait({pending}, timeout=SSE_PING_INTERVAL_SECONDS)
+                if not done:
+                    yield sse.encode_event("ping", {"ts": uistore.now_iso()})
+                    continue
+                try:
+                    item = pending.result()
+                except StopAsyncIteration:
+                    return
+                pending = None
+                yield sse.encode_event(item["event"], item["data"])
+        finally:
+            if pending is not None:
+                pending.cancel()
+                try:
+                    await pending
+                except (asyncio.CancelledError, StopAsyncIteration):
+                    pass
+            await agen.aclose()
+            await stream.stop()  # cancel 消费 task + remove_back_queue（队列泄漏纪律）
 
     return stream_response(
         _frame_source(),
