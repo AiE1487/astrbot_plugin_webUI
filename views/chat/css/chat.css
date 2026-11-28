@@ -508,19 +508,69 @@
   background: rgba(249, 111, 104, 0.08);
 }
 
-/* ── 搜索引用来源（C1：正文 <ref> 引用过的来源 chips） ── */
+/* ── 搜索引用来源折叠区（C1：正文 <ref> 引用过的来源 chips；结构对齐思考区） ── */
 .msg-sources {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  border: 1px solid var(--line-border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.02);
 }
 
 .msg-sources .ms-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-panel);
+  color: var(--text-caption);
+  cursor: pointer;
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+
+.msg-sources .ms-head:hover {
+  background: var(--accent-10);
+}
+
+.msg-sources .ms-head-icon {
+  color: var(--accent);
+}
+
+.msg-sources .ms-head-title {
+  font-family: var(--font-mono-tag);
+  font-size: 10px;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.msg-sources .ms-count {
   font-family: var(--font-mono-tag);
   font-size: 9px;
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-  color: var(--text-caption);
+  letter-spacing: 0.14em;
+  color: var(--text-secondary);
+}
+
+.msg-sources .ms-chevron {
+  margin-left: auto;
+  color: var(--text-secondary);
+  transition: transform var(--t-fast) var(--ease-out);
+}
+
+.msg-sources.is-open .ms-chevron {
+  transform: rotate(180deg);
+}
+
+.msg-sources .ms-body {
+  display: none;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line-border);
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.msg-sources.is-open .ms-body {
+  display: block;
 }
 
 .msg-sources .ms-list {

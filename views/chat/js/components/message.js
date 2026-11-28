@@ -72,9 +72,13 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
 
   /**
    * 来源 chips 脚注（C1）：正文引用过且解析命中的搜索来源，标题可点回源页。
+   * 折叠结构对齐思考区/工具组范式：头部按钮（图标+标题+计数+箭头）控制
+   * .is-open，默认折叠；手动开合经 sourcesToggled 跨重建（流式合帧重建/
+   * 全量重建）尊重，按消息 id（流式占位 = "stream:<genId>"）记忆。
+   * @param {string} key 开合记忆键（消息 id）
    * @param {Array<{index: string, url: string, title: string}>} used collectUsedRefs 产出
    */
-  function buildSourcesFooter(used) {
+  function buildSourcesFooter(key, used) {
     const list = el("div", { class: "ms-list" });
     for (const ref of used) {
       const text = ref.title || ref.url || ref.index;
@@ -89,19 +93,36 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       );
       list.appendChild(chip);
     }
-    return el("div", { class: "msg-sources" },
-      el("div", { class: "ms-head", text: t("msg.sources", "SOURCES · 参考来源") }),
-      list,
+    const root = el("div", { class: "msg-sources" },
+      el("button", {
+        class: "ms-head",
+        type: "button",
+        onclick: () => {
+          const open = !root.classList.contains("is-open");
+          sourcesToggled.set(key, open);
+          root.classList.toggle("is-open", open);
+        },
+      },
+        icon("link", { size: 12, className: "ms-head-icon" }),
+        el("span", { class: "ms-head-title", text: t("msg.sources", "SOURCES · 参考来源") }),
+        el("span", { class: "ms-count", text: `· ${used.length}` }),
+        icon("chevronDown", { size: 12, className: "ms-chevron" }),
+      ),
+      el("div", { class: "ms-body" }, list),
     );
+    root.classList.toggle("is-open", Boolean(sourcesToggled.get(key)));
+    return root;
   }
 
   /**
-   * 来源脚注同步：按正文引用重建 chips（无来源时隐藏），流式占位与终态同构。
+   * 来源脚注同步：按正文引用重建折叠块（无来源时隐藏），流式占位与终态同构；
+   * 开合态从 sourcesToggled 读取，重建不丢手动选择。
    * @param {HTMLElement} holder .msg-sources 容器
+   * @param {string} key 开合记忆键（消息 id）
    * @param {string} text 正文
    * @param {Map<string, {url: string, title: string, snippet: string}>} sources 来源映射
    */
-  function syncSourcesFooter(holder, text, sources) {
+  function syncSourcesFooter(holder, key, text, sources) {
     const used = sources.size > 0 ? collectUsedRefs(text, sources) : [];
     holder.replaceChildren();
     if (used.length === 0) {
@@ -119,6 +140,8 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
   const reasoningToggled = new Map();
   /** @type {Map<string, boolean>} 用户手动开合的工具组（msgId → open，跨重建尊重手动选择） */
   const toolGroupToggled = new Map();
+  /** @type {Map<string, boolean>} 用户手动开合的来源脚注（msgId → open，跨重建尊重；默认折叠） */
+  const sourcesToggled = new Map();
   /** @type {Map<string, boolean>} 思考区「跟随最新输出」标志（id → follow；缺省=跟随）。
    *  滚动监听维护：距底 <60px 恢复跟随、上翻即暂停（v0.5.0 条目3）——程序化
    *  滚到底部同样触发监听自动回置跟随态，无需区分滚动来源。 */
@@ -422,7 +445,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     // 来源 chips 脚注（C1）：正文引用过的搜索来源；流式占位恒挂载（空时隐藏），
     // patchStreaming 随 100ms 合帧增量重建
     const sourcesHolder = el("div", { class: "msg-sources-holder" });
-    syncSourcesFooter(sourcesHolder, msg.text ?? "", refCtx.refs);
+    syncSourcesFooter(sourcesHolder, String(msg.id), msg.text ?? "", refCtx.refs);
     if (sourcesHolder.style.display !== "none" || msg.streaming) {
       card.appendChild(sourcesHolder);
     }
@@ -636,7 +659,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     streamRenderAt = Date.now();
     applyMarkdown(refs.mdHost, refs.latestText, refs.cursor, refs.refCtx);
     // 来源脚注与正文同帧同步（refs 只随 text_delta 进入正文，无需独立节流）
-    syncSourcesFooter(refs.sourcesHolder, refs.latestText, refs.refCtx.refs);
+    syncSourcesFooter(refs.sourcesHolder, refs.msgId, refs.latestText, refs.refCtx.refs);
     if (pinned) scrollToBottom();
   }
 
