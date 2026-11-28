@@ -1,5 +1,25 @@
 # 更新日志
 
+## v0.5.1（2026-11-29）
+
+搜索结果引用渲染（前端）。
+
+- **搜索引用徽章 + 来源列表**（前端）：宿主启用任一 `web_search_*` 内置工具
+  时，主代理注入官方引用格式 `<ref>index</ref>`（`astr_main_agent.py`
+  `WEB_SEARCH_CITATION_PROMPT`，index 为工具结果 `results[].index` 的
+  `"<uuid>.<序号>"`），官方 WebChat 会渲染为可点击引用徽章，本插件 WebUI 此前
+  无此规则、标签按原文字面透出。现新增 `views/chat/js/refs.js` 提取层（镜像
+  dashboard `extract_web_search_refs`：遍历消息 `tools[].result` 识别
+  `{"results":[{index,url,title,snippet}]}` 统一形状，坏 JSON/非该形状/超大
+  载荷静默跳过，第三方工具不受影响）；markdown.js 新增 `<ref>` 行内规则——
+  助手消息渲染为来源徽章（序号取 index 末段，悬浮标题，有合法 URL 则新开
+  来源页；解析不到降级灰色静态徽章悬浮提示），用户消息不传上下文保留原文；
+  正文引用过的来源另在消息卡片内以 chips 脚注列出（`SOURCES · 参考来源`，
+  按首现顺序去重，仅列解析命中项，对齐官方 `used_refs` 口径）。流式期间来源
+  映射按工具签名（id:phase）增量重建避免重复 JSON.parse、脚注随 100ms 合帧
+  与正文同帧同步；历史/分段（flush）/主动消息同构生效。徽章与脚注 URL 均过
+  `safeUrl` 协议白名单。新 i18n 键 `msg.sources` / `msg.refMissing`。
+
 ## v0.5.0（2026-11-27）
 
 多功能更新（前后端，7 项）：主动回复实时上屏、分段回复逐段落库与气泡切分、

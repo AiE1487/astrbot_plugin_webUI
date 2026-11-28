@@ -10,7 +10,7 @@
 
 ![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A5%204.29-0098DC)
 ![Python](https://img.shields.io/badge/Python-%E2%89%A5%203.12-0098DC)
-![Version](https://img.shields.io/badge/version-v0.5.0-CBFF40)
+![Version](https://img.shields.io/badge/version-v0.5.1-CBFF40)
 ![License](https://img.shields.io/badge/license-MIT-CBFF40)
 
 </div>
@@ -174,7 +174,7 @@ v0.5.0 起页面传输/初始化失败（网络异常、服务暂不可达等）
 <details>
 <summary><b>真机验收清单（M1–M4，发布前逐项确认）</b></summary>
 
-- [ ] **M1 连通**：① 内嵌视图能打开且 `GET health` 返回 `{status:"ok", version:"v0.5.0"}`；
+- [ ] **M1 连通**：① 内嵌视图能打开且 `GET health` 返回 `{status:"ok", version:"v0.5.1"}`；
       ② 若注入 bridge 401/缺失，自研 postMessage 客户端自动生效；
       ③ 独立端口可登录（空密码本机免密、设密码后他机可登录、连错 5 次锁 60s）；
 - [ ] **M2 对话与流式**：① 选人格发消息流式出字；② 思考模型 reasoning 实时显示；
@@ -188,7 +188,8 @@ v0.5.0 起页面传输/初始化失败（网络异常、服务暂不可达等）
       宿主 `data/attachments/` 并注册宿主附件库；④ 文本附件作为 file part 交
       宿主管道（不再全文注入）；⑤ 非多模态模型发图被阻断提示
       （`model_not_multimodal`）；⑥ 宿主 bot 侧发出的图片/文件在助手消息中
-      显示为附件；
+      显示为附件；⑦ 启用 web_search 工具后，回复正文 `<ref>` 引用渲染为
+      来源徽章（悬浮标题/可点击），消息底部出现「SOURCES · 参考来源」chips；
 - [ ] **M4 legacy 归档与回归**：① v0.1.x 旧会话在列表中带「旧版」徽标、续写
       入口禁用、可查看历史、可删除归档且不触宿主数据；② 全功能回归 M2/M3
       清单；③ 重载插件/重启宿主后会话与历史数据仍在；④ 独立端口弱网（限速）

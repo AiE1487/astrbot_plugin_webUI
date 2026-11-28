@@ -386,6 +386,42 @@
   word-break: break-all;
 }
 
+/* 搜索引用徽章（C1：宿主官方 <ref>index</ref> 格式） */
+.md-content .md-ref {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  margin: 0 1px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--line-border);
+  font-family: var(--font-mono-tag);
+  font-size: 10px;
+  line-height: 1;
+  color: var(--accent);
+  text-decoration: none;
+  vertical-align: 1px;
+  cursor: pointer;
+  transition:
+    background var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out);
+}
+
+.md-content a.md-ref:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: var(--accent);
+}
+
+/* 引用解析不到来源（工具结果缺失/已裁剪/模型编造 index） */
+.md-content .md-ref.is-missing {
+  color: var(--text-caption);
+  background: rgba(255, 255, 255, 0.05);
+  cursor: default;
+}
+
 .md-content img.md-img {
   max-width: 100%;
   max-height: 320px;
@@ -470,6 +506,65 @@
   color: var(--error);
   border-color: rgba(249, 111, 104, 0.45);
   background: rgba(249, 111, 104, 0.08);
+}
+
+/* ── 搜索引用来源（C1：正文 <ref> 引用过的来源 chips） ── */
+.msg-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.msg-sources .ms-head {
+  font-family: var(--font-mono-tag);
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--text-caption);
+}
+
+.msg-sources .ms-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.msg-sources .ms-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 280px;
+  padding: 3px 9px;
+  border: 1px solid var(--line-border);
+  border-radius: 999px;
+  background: var(--bg-item);
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
+}
+
+.msg-sources a.ms-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.msg-sources .ms-n {
+  font-family: var(--font-mono-tag);
+  font-size: 9px;
+  color: var(--accent);
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  padding: 1px 4px;
+}
+
+.msg-sources .ms-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ── 附件（用户消息内；缩略图/文件卡） ────────────────── */

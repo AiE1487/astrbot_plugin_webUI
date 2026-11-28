@@ -75,6 +75,8 @@
       "msg.stopped": "Stopped",
       "msg.failed": "Generation failed",
       "msg.usage": "TOKENS {out}/{total}",
+      "msg.sources": "SOURCES · Sources",
+      "msg.refMissing": "No matching search source",
       "attach.truncated": "Truncated",
       "tools.tag": "TOOL_CALL",
       "tools.groupTitle": "TOOL_CALLS",

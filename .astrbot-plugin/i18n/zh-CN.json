@@ -75,6 +75,8 @@
       "msg.stopped": "已停止",
       "msg.failed": "生成失败",
       "msg.usage": "TOKENS {out}/{total}",
+      "msg.sources": "SOURCES · 参考来源",
+      "msg.refMissing": "未找到对应搜索来源",
       "attach.truncated": "已截断",
       "tools.tag": "TOOL_CALL",
       "tools.groupTitle": "TOOL_CALLS · 工具调用",

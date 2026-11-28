@@ -8,6 +8,10 @@
  *   100ms 时间节流合帧（setTimeout 兜底，后台标签页 rAF 不触发的场景也能渲染）。
  * - 正文与用户输入均经 markdown.js 渲染（DOM 构建，零 innerHTML）；
  * - AI 消息的 meta 标签显示当前会话人格名（无人格时回退 "AI"）；
+ * - 搜索引用（C1）：助手消息正文 <ref>index</ref> 渲染为来源徽章（refs.js 从
+ *   tools[].result 提取映射，markdown.js options.refs 消费），正文引用过的来源
+ *   另以 chips 脚注列出；流式期间映射随 tool_result 增量重建、脚注随 100ms 合帧
+ *   同步（refs 只随 text_delta 进入正文，无需独立节流通道）；
  * - 可选头像（uiSettings.showAvatars，默认关闭）：AI 用人格头像/人格名首字徽标，
  *   用户用自定义头像/图标；时间戳与 TOKENS 用量可经设置面板开关；
  * - 无会话空态仅提示「暂无对话」（默认人格自动建会话，无需选人格组件）；
@@ -15,7 +19,8 @@
  */
 
 import { el, icon } from "../icons.js";
-import { renderMarkdown, placeCursorAtEnd } from "../markdown.js";
+import { renderMarkdown, placeCursorAtEnd, safeUrl } from "../markdown.js";
+import { collectSearchSources, collectUsedRefs } from "../refs.js";
 import { createToolGroup, createToolPanel, formatSize, openLightbox, toast } from "./panels.js";
 
 /** @param {string} iso */
@@ -30,15 +35,16 @@ function hhmm(iso) {
  * @param {HTMLElement} host
  * @param {string} text
  * @param {HTMLElement} [cursor] 光标（display:none 时不放置）
+ * @param {{refs: Map<string, {url?: string, title?: string, snippet?: string}>, missingHint: string}|null} [refCtx] 引用徽章上下文（助手消息传，用户消息缺省）
  */
-function applyMarkdown(host, text, cursor) {
+function applyMarkdown(host, text, cursor, refCtx = null) {
   host.replaceChildren();
   if (!text) {
     host.style.display = "none"; // 兜底（CSS :empty 同效果）
     return;
   }
   host.style.display = "";
-  host.appendChild(renderMarkdown(text));
+  host.appendChild(renderMarkdown(text, refCtx ? { refs: refCtx.refs, missingHint: refCtx.missingHint } : undefined));
   if (cursor && cursor.style.display !== "none") {
     placeCursorAtEnd(/** @type {HTMLElement} */ (host.firstElementChild), cursor);
   }
@@ -58,6 +64,55 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
   const flow = el("div", { class: "message-flow" });
   scrollEl.appendChild(flow);
 
+  /** 引用 index 的徽章/脚注序号（"34b2.1" → "1"，无点分用全量，脚注与徽章同口径） */
+  function refLabel(index) {
+    const dot = index.lastIndexOf(".");
+    return dot >= 0 && dot + 1 < index.length ? index.slice(dot + 1) : index;
+  }
+
+  /**
+   * 来源 chips 脚注（C1）：正文引用过且解析命中的搜索来源，标题可点回源页。
+   * @param {Array<{index: string, url: string, title: string}>} used collectUsedRefs 产出
+   */
+  function buildSourcesFooter(used) {
+    const list = el("div", { class: "ms-list" });
+    for (const ref of used) {
+      const text = ref.title || ref.url || ref.index;
+      const url = safeUrl(ref.url);
+      const chip = url
+        ? el("a", { class: "ms-chip", href: url, target: "_blank", rel: "noopener noreferrer" })
+        : el("span", { class: "ms-chip" });
+      chip.title = text;
+      chip.append(
+        el("span", { class: "ms-n", text: refLabel(ref.index) }),
+        el("span", { class: "ms-title", text }),
+      );
+      list.appendChild(chip);
+    }
+    return el("div", { class: "msg-sources" },
+      el("div", { class: "ms-head", text: t("msg.sources", "SOURCES · 参考来源") }),
+      list,
+    );
+  }
+
+  /**
+   * 来源脚注同步：按正文引用重建 chips（无来源时隐藏），流式占位与终态同构。
+   * @param {HTMLElement} holder .msg-sources 容器
+   * @param {string} text 正文
+   * @param {Map<string, {url: string, title: string, snippet: string}>} sources 来源映射
+   */
+  function syncSourcesFooter(holder, text, sources) {
+    const used = sources.size > 0 ? collectUsedRefs(text, sources) : [];
+    holder.replaceChildren();
+    if (used.length === 0) {
+      holder.style.display = "none";
+      return;
+    }
+    holder.style.display = "";
+    holder.appendChild(buildSourcesFooter(used));
+  }
+
+
   let currentCid = /** @type {string|null} */ (null);
   let pinned = true;
   /** @type {Map<string, boolean>} 用户手动开合的 reasoning（id → open） */
@@ -68,7 +123,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
    *  滚动监听维护：距底 <60px 恢复跟随、上翻即暂停（v0.5.0 条目3）——程序化
    *  滚到底部同样触发监听自动回置跟随态，无需区分滚动来源。 */
   const reasoningFollow = new Map();
-  /** @type {{genId: string, msgId: string, mdHost: HTMLElement, cursor: HTMLElement, latestText: string, reasoningWrap: HTMLElement, reasoningText: Text, reasoningCursor: HTMLElement, reasoningHeadState: HTMLElement, reasoningBlock: HTMLElement, reasoningBody: HTMLElement | null, attachmentsHolder: HTMLElement, attachmentIds: Set<string>, toolGroup: {root: HTMLElement, body: HTMLElement, setCount: Function, autoOpen: Function, appendPanel: Function} | null, waitRow: HTMLElement, waitLabel: HTMLElement, panels: Map<string, {update: Function}>} | null} */
+  /** @type {{genId: string, msgId: string, mdHost: HTMLElement, cursor: HTMLElement, latestText: string, refCtx: {refs: Map<string, {url?: string, title?: string, snippet?: string}>, missingHint: string}, sourcesHolder: HTMLElement, sourcesKey: string, reasoningWrap: HTMLElement, reasoningText: Text, reasoningCursor: HTMLElement, reasoningHeadState: HTMLElement, reasoningBlock: HTMLElement, reasoningBody: HTMLElement | null, attachmentsHolder: HTMLElement, attachmentIds: Set<string>, toolGroup: {root: HTMLElement, body: HTMLElement, setCount: Function, autoOpen: Function, appendPanel: Function} | null, waitRow: HTMLElement, waitLabel: HTMLElement, panels: Map<string, {update: Function}>} | null} */
   let streamingRefs = null;
   let loadMoreBusy = false;
 
@@ -346,15 +401,30 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       reasoningBody = reasoningParts.body;
     }
 
+    // 搜索引用上下文（C1）：助手消息恒传映射（含空映射——模型引用但工具结果
+    // 缺失/已裁剪时徽章降级灰色样式，原文不再透出）；用户消息不传保留原文
+    const refCtx = {
+      refs: collectSearchSources(msg.tools),
+      missingHint: t("msg.refMissing", "未找到对应搜索来源"),
+    };
+
     // 正文（markdown 渲染；流式增量只改这个容器）
     const textCursor = el("span", {
       class: "breathe-cursor",
       style: { display: msg.textActive ? "" : "none" },
     });
     const mdHost = el("div", { class: "msg-text" }, textCursor);
-    applyMarkdown(mdHost, msg.text ?? "", textCursor);
+    applyMarkdown(mdHost, msg.text ?? "", textCursor, refCtx);
     if (msg.text || msg.streaming || msg.pendingPoll) {
       card.appendChild(mdHost);
+    }
+
+    // 来源 chips 脚注（C1）：正文引用过的搜索来源；流式占位恒挂载（空时隐藏），
+    // patchStreaming 随 100ms 合帧增量重建
+    const sourcesHolder = el("div", { class: "msg-sources-holder" });
+    syncSourcesFooter(sourcesHolder, msg.text ?? "", refCtx.refs);
+    if (sourcesHolder.style.display !== "none" || msg.streaming) {
+      card.appendChild(sourcesHolder);
     }
 
     // 附件（v1.1：助手消息 attachments[] 与用户消息同构，渲染路径角色无关，
@@ -456,6 +526,9 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
           mdHost,
           cursor: textCursor,
           latestText: String(msg.text ?? ""),
+          refCtx,
+          sourcesHolder,
+          sourcesKey: "",
           reasoningWrap: /** @type {HTMLElement} */ (reasoningBlock),
           reasoningText: /** @type {Text} */ (reasoningBlock?.querySelector(".reasoning-text")?.firstChild ?? document.createTextNode("")),
           reasoningCursor: /** @type {HTMLElement} */ (reasoningBlock?.querySelector(".breathe-cursor")),
@@ -561,7 +634,9 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     const refs = streamRenderRefs;
     if (!refs) return;
     streamRenderAt = Date.now();
-    applyMarkdown(refs.mdHost, refs.latestText, refs.cursor);
+    applyMarkdown(refs.mdHost, refs.latestText, refs.cursor, refs.refCtx);
+    // 来源脚注与正文同帧同步（refs 只随 text_delta 进入正文，无需独立节流）
+    syncSourcesFooter(refs.sourcesHolder, refs.latestText, refs.refCtx.refs);
     if (pinned) scrollToBottom();
   }
 
@@ -576,6 +651,17 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       return;
     }
     const refs = streamingRefs;
+    // 来源映射增量重建（C1）：viewMessages 的 streamView.tools 是快照拷贝，
+    // 流式期间改用 refCtx.refs 常驻映射——按工具签名（id:phase，result 回填
+    // 必伴随 phase 转变）检测变化后整体重建，避免每次合帧重复 JSON.parse
+    const toolsKey = stream.tools.map((tool) => `${tool.id}:${tool.phase ?? ""}`).join("|");
+    if (toolsKey !== refs.sourcesKey) {
+      refs.sourcesKey = toolsKey;
+      refs.refCtx.refs.clear();
+      for (const [index, meta] of collectSearchSources(stream.tools)) {
+        refs.refCtx.refs.set(index, meta);
+      }
+    }
     refs.latestText = stream.text;
     refs.cursor.style.display = stream.textActive ? "" : "none";
     streamRenderRefs = refs;
