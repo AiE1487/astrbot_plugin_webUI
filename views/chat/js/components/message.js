@@ -130,7 +130,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
       return;
     }
     holder.style.display = "";
-    holder.appendChild(buildSourcesFooter(used));
+    holder.appendChild(buildSourcesFooter(key, used));
   }
 
 
