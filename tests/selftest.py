@@ -28,11 +28,12 @@
     流式配置适配（read_streaming_response / config 端点透传）、并发 send 竞态
     （TOCTOU）、删除生成中会话（取消先行，已删历史不复活）；
   - J6：SSE 保活 ping（不占业务 seq）；
-  - D11/D12：非流式分段落库（v0.5.0 条目7，评审修正 A/B）——宿主分段回复 N 段
-    plain(streaming=False) 帧 = N 行 bot 历史 + N-1 个 flush{message_id} 事件，
-    末段保留到 end 落库（done.message_id = 真实末行 id，与条目6 幂等键衔接）、
-    stats 双变量（flush 只重置落库绑定，done.usage 不全零）、工具段不触发切段、
-    stats 先到不为空累积器造 stats-only 空行；
+  - D11/D12：非流式段合并行（v0.6.0 契约，取代 v0.5.0 逐段落库）——宿主分段
+    回复 N 段 plain(streaming=False) 帧 = 1 条 bot 合并行（正文 = 段文本换行
+    join、工具段照旧穿插 parts、≥2 段写 content.segments 且历史出参透传）+
+    N 个 segment{index,text,streaming:false} 事件（照旧 emit text_delta 供前端
+    占位）、done.message_id = 合并行 id（与条目6 幂等键衔接）、stats 单变量绑定
+    合并行、单段保持现有积累语义（不写 segments）、stats 先到不造空行；
   - W：主动消息被动通道（v0.5.0 条目4）——ws_sub_webui_ watch 队列按 cid 寻址、
     fake_proactive_send 模拟适配器三路投递（流队列/纯被动/空闲）、complete 帧
     消息边界 -> 每条主动消息独立 watch_message、生成中帧并入当前回复（宿主一致
@@ -40,6 +41,20 @@
     后队列清理（泄漏纪律）、standalone 路由表、缓冲条数上限（W7：长连接内存
     与重连重放带宽有界，裁剪旧事件安全口径）；
   - D13：SSE 重放 cursor 修复回归（非终态订阅不重复投递末尾事件）；
+  - D14：流式+分段（outputPro 时序，探针B 复跑结论回归）——先流式增量全文再
+    非流式段帧：段模式切换后段帧只 emit segment{streaming:true} 不再 emit
+    text_delta（防重复上屏）、无重复全文行（一轮恰一条合并行）、喂入的末段帧
+    不丢、行文本 = 段的换行合并（流式原始全文被段合并文本替换）；
+  - D15：混合帧序（宿主流式期间工具/插件独立 send，respond/stage.py:271 实源
+    注释佐证真实可达）——段模式中的流式增量开新段不粘接、首个段帧遇不匹配
+    流式 pending 保留为独立段（不 drop 丢内容，仅 pending 以段文本为前缀的
+    outputPro 分段回放才替换）、跨流式段的段间换行不丢、流式增量多帧拼接同
+    段（segment 按 index 覆盖 emit 全量）、content.segments 与行正文一致；
+  - D16：孤儿固化变体（评审 r2b）——流式文本被 tool_call/媒体/actionrow 等
+    中间帧固化进 parts 后段帧才到达：首个段帧把固化 plain 逐块登记为段（补换
+    行、保持穿插位置），content.segments 拼接 ≡ 行正文、无粘接无丢失；流式段
+    被中间帧打断后延续增量开新段；拼接全文前缀匹配（outputPro 回放 + 固化
+    plain 组合）仍整体替换且工具段保留；
   - H：附件（宿主附件区落盘 + db 注册 + 索引 f_id↔attachment_id + 白名单 /
     防穿越 / 413 / 截断 / 孤儿清理）；
   - L：standalone 鉴权 / 限速 / token 纯逻辑；E/K：路由表精确注册、契约错误包、
@@ -803,6 +818,7 @@ async def _test_conversation_service() -> None:
             ],
             "reasoning": "想了想",
             "agent_stats": {"token_usage": {"input_other": 3, "input_cached": 2, "output": 5}},
+            "segments": ["这是一张图", "附加段"],
         },
         sender_id="bot", sender_name="bot", turn_id="cp1",
     )
@@ -811,6 +827,7 @@ async def _test_conversation_service() -> None:
     check("C19 历史两条（user+bot）", [m["role"] for m in result["messages"]] == ["user", "assistant"], str(result["messages"]))
     bot_msg = result["messages"][1]
     check("C20 bot 文本/reasoning/usage", bot_msg["text"] == "这是一张图" and bot_msg["reasoning"] == {"content": "想了想"} and bot_msg["usage"] == {"output": 5, "total": 10}, str(bot_msg))
+    check("C20-2 bot segments 元数据透传（≥2 段，正文拼接不变）", bot_msg.get("segments") == ["这是一张图", "附加段"], str(bot_msg.get("segments")))
     check("C20-1 bot stats 映射（常驻统计栏恢复源）", bot_msg.get("stats") == {"cache_rate": 0.2, "context_tokens": 0, "max_context_tokens": None, "input_cached": 2, "input_other": 3, "output": 5}, str(bot_msg.get("stats")))
     check("C21 bot tools 映射", bot_msg["tools"][0]["name"] == "get_weather" and bot_msg["tools"][0]["result"] == "晴", str(bot_msg.get("tools")))
     user_msg = result["messages"][0]
@@ -1465,13 +1482,14 @@ async def _collect_frames(source, frames: list[str], limit: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# D11/D12. 非流式分段落库（v0.5.0 条目7：宿主分段回复/多 Plain 链在 webui 出路
-# 不再丢前段；评审修正 A stats 双变量 / B 先 flush 再 accumulate）
+# D11/D12. 非流式段合并行（v0.6.0 契约：一轮回复只落一条 bot 合并行，segment
+# 取代 flush；正文 = 段文本换行 join、工具段照旧穿插 parts、≥2 段写
+# content.segments）
 # ---------------------------------------------------------------------------
 
 
 async def _test_chat_segmented_flush() -> None:
-    print("== D11. 非流式分段落库：N 段=N 行 + N-1 个 flush，末段=done.message_id ==")
+    print("== D11. 非流式分段：3 段帧 = 1 合并行 + segment×3 + done.message_id=行id ==")
     chat_service._GENERATIONS.clear()
     sandbox = fresh_sandbox()
     plugin = make_plugin(sandbox)
@@ -1491,39 +1509,67 @@ async def _test_chat_segmented_flush() -> None:
 
     events = [e["event"] for e in entry["buffer"]]
     check(
-        "D11-1 事件序列 text_delta×3 + flush×2 + done（先 flush 再 accumulate）",
-        events == ["text_delta", "flush", "text_delta", "flush", "text_delta", "done"],
+        "D11-1 事件序列 text_delta×3 + segment×3 + done（非流式段帧照旧 emit text_delta）",
+        events == ["text_delta", "segment", "text_delta", "segment", "text_delta", "segment", "done"],
         str(events),
     )
     bot_rows = [r for r in hm.rows if r.content.get("type") == "bot"]
-    check("D11-2 N 段落 N 行历史（不再只剩末段）", len(bot_rows) == 3, str(len(bot_rows)))
+    check("D11-2 一轮回复只落一条 bot 合并行", len(bot_rows) == 1, str(len(bot_rows)))
     check(
-        "D11-3 各行正文独立且有序",
-        [pipeline_bridge.collect_plain_text_from_message_parts(r.content["message"]) for r in bot_rows] == ["第一段", "第二段", "第三段"],
-        str([r.content["message"] for r in bot_rows]),
+        "D11-3 行正文 = 段文本换行合并",
+        bot_rows and pipeline_bridge.collect_plain_text_from_message_parts(bot_rows[0].content["message"]) == "第一段\n第二段\n第三段",
+        str(bot_rows[0].content if bot_rows else None),
     )
-    flush_events = [e for e in entry["buffer"] if e["event"] == "flush"]
+    segment_events = [e for e in entry["buffer"] if e["event"] == "segment"]
     check(
-        "D11-4 flush 载荷 = {message_id: m_真实行id}（N-1 个）",
-        len(flush_events) == 2
-        and flush_events[0]["data"]["message_id"] == f"m_{bot_rows[0].id}"
-        and flush_events[1]["data"]["message_id"] == f"m_{bot_rows[1].id}"
-        and set(flush_events[0]["data"].keys()) == {"seq", "message_id"},
-        str([e["data"] for e in flush_events]),
+        "D11-4 segment 载荷 {index, text, streaming:false}（index 0 起、text 权威）",
+        len(segment_events) == 3
+        and [(e["data"]["index"], e["data"]["text"]) for e in segment_events] == [(0, "第一段"), (1, "第二段"), (2, "第三段")]
+        and all(e["data"]["streaming"] is False for e in segment_events)
+        and set(segment_events[0]["data"].keys()) == {"seq", "index", "text", "streaming"},
+        str([e["data"] for e in segment_events]),
     )
     done = entry["buffer"][-1]["data"]
     check(
-        "D11-5 done.message_id = 真实末行 id（随机兜底分支不可达，条目6 幂等键衔接）",
-        done["message_id"] == f"m_{bot_rows[2].id}",
+        "D11-5 done.message_id = 合并行真实 id（随机兜底分支不可达，条目6 幂等键衔接）",
+        bot_rows and done["message_id"] == f"m_{bot_rows[0].id}",
         str(done),
     )
-    check("D11-6 拆行后无行携带 agent_stats（本次无 stats 帧）", all(not r.content.get("agent_stats") for r in bot_rows))
+    check(
+        "D11-6 content.segments = 段文本数组（≥2 段写入）",
+        bot_rows and bot_rows[0].content.get("segments") == ["第一段", "第二段", "第三段"],
+        str(bot_rows[0].content.get("segments") if bot_rows else None),
+    )
     check("D11-7 队列已清理", gen_id not in _stub_queue_mgr().back_queues)
-    check("D11-8 流式增量不受影响（每段全文一次 text_delta）", [e["data"]["delta"] for e in entry["buffer"] if e["event"] == "text_delta"] == ["第一段", "第二段", "第三段"])
+    check(
+        "D11-8 段间 plain 独立成块（正文拼接换行来源 = append_segment_newline）",
+        bot_rows and [p["text"] for p in bot_rows[0].content["message"] if p["type"] == "plain"] == ["第一段\n", "第二段\n", "第三段"],
+        str([p for p in bot_rows[0].content["message"] if p["type"] == "plain"] if bot_rows else None),
+    )
+    # 历史出参透传：content.segments -> 消息字段（前端刷新后重切显示的数据源）
+    result = await conversation_service.page_history(plugin.context, sandbox, cid, 1, 30)
+    seg_msg = next(m for m in result["messages"] if m["role"] == "assistant")
+    check(
+        "D11-9 历史出参透传 segments（正文 text 换行合并不变）",
+        seg_msg.get("segments") == ["第一段", "第二段", "第三段"] and seg_msg["text"] == "第一段\n第二段\n第三段",
+        str(seg_msg),
+    )
+
+    # 单段（宿主不分段的普通非流式回复）：恰 1 行、无 segments 元数据
+    gen2 = await chat_service.start_generation(plugin, cid, "单段")
+    await feed_frames(gen2, [
+        {"type": "plain", "data": "唯一正文", "streaming": False, "chain_type": None, "message_id": gen2},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen2},
+    ])
+    await asyncio.wait_for(chat_service._GENERATIONS[gen2]["task"], timeout=10)
+    rows_after = len(hm.rows)
+    bot_row2 = [r for r in hm.rows[rows_after - 1:] if r.content.get("type") == "bot"]
+    check("D11-10 单段保持现有积累语义（1 行、正文即段文本）", len(bot_row2) == 1 and pipeline_bridge.collect_plain_text_from_message_parts(bot_row2[0].content["message"]) == "唯一正文", str([r.content for r in bot_row2]))
+    check("D11-11 单段不写 content.segments（前端整条渲染）", bot_row2 and "segments" not in bot_row2[0].content, str(bot_row2[0].content if bot_row2 else None))
 
 
-async def _test_chat_flush_stats_tools() -> None:
-    print("== D12. flush 与 stats/工具段组合：stats 绑定首行、工具段不切段、done.usage 不全零 ==")
+async def _test_chat_segment_stats_tools() -> None:
+    print("== D12. 段合并行与 stats/工具段组合：单行 stats 绑定、工具段穿插、done.usage 不全零 ==")
     chat_service._GENERATIONS.clear()
     sandbox = fresh_sandbox()
     plugin = make_plugin(sandbox)
@@ -1546,29 +1592,38 @@ async def _test_chat_flush_stats_tools() -> None:
 
     events = [e["event"] for e in entry["buffer"]]
     check(
-        "D12-1 工具帧不触发切段（无 tool 段 flush）",
-        events == ["stats", "text_delta", "tool_call", "tool_result", "flush", "text_delta", "done"],
+        "D12-1 工具帧不触发切段（无 tool 段 segment）",
+        events == ["stats", "text_delta", "segment", "tool_call", "tool_result", "text_delta", "segment", "done"],
         str(events),
     )
     bot_rows = [r for r in hm.rows if r.content.get("type") == "bot"]
-    check("D12-2 两行：段一+工具段同行、段二独立行", len(bot_rows) == 2, str(len(bot_rows)))
-    row1_types = [p["type"] for p in bot_rows[0].content["message"]]
-    check("D12-3 首行 parts 含正文与回填工具段", row1_types == ["plain", "tool_call"], str(row1_types))
+    check("D12-2 单行合并（段一+工具段+段二同一条 bot 行）", len(bot_rows) == 1, str(len(bot_rows)))
+    row_types = [p["type"] for p in bot_rows[0].content["message"]]
+    check("D12-3 工具段照旧穿插 parts（plain/tool_call/plain）", row_types == ["plain", "tool_call", "plain"], str(row_types))
     check(
-        "D12-4 stats 绑定首个落库行（pending_stats 重置后末行不带，避免拆行双计）",
-        bot_rows[0].content.get("agent_stats", {}).get("token_usage", {}).get("output") == 5
-        and not bot_rows[1].content.get("agent_stats"),
-        str([r.content.get("agent_stats") for r in bot_rows]),
+        "D12-4 stats 绑定该合并行（agent_stats 帧唯一落行点）",
+        bot_rows[0].content.get("agent_stats", {}).get("token_usage", {}).get("output") == 5,
+        str(bot_rows[0].content.get("agent_stats")),
     )
     done = entry["buffer"][-1]["data"]
     check(
-        "D12-5 done.usage 取 last_agent_stats（修正 A：flush 不清空，end 前无新 stats 帧不全零）",
+        "D12-5 done.usage 取 last_agent_stats（end 前无新 stats 帧不全零）",
         done["usage"] == {"output": 5, "total": 10},
         str(done),
     )
     check("D12-6 stats 实时事件恰一次", sum(1 for e in entry["buffer"] if e["event"] == "stats") == 1)
+    check(
+        "D12-7 行正文换行合并 + 工具段穿插（跨工具段的段间换行不丢）",
+        pipeline_bridge.collect_plain_text_from_message_parts(bot_rows[0].content["message"]) == "段一\n段二",
+        str(bot_rows[0].content["message"]),
+    )
+    check(
+        "D12-8 content.segments 与 live segment 事件段文本一致",
+        bot_rows[0].content.get("segments") == ["段一", "段二"],
+        str(bot_rows[0].content.get("segments")),
+    )
 
-    # stats 先到 + 单段：首帧 flush 不为空累积器造 stats-only 空行（stats 顺延绑定）
+    # stats 先到 + 单段：恰 1 行且 stats 绑定（无 stats-only 空行语义延续）
     rows_before = len(hm.rows)
     gen2 = await chat_service.start_generation(plugin, cid, "stats 单段")
     await feed_frames(gen2, [
@@ -1579,9 +1634,281 @@ async def _test_chat_flush_stats_tools() -> None:
     await asyncio.wait_for(chat_service._GENERATIONS[gen2]["task"], timeout=10)
     new_rows = hm.rows[rows_before:]
     bot_rows2 = [r for r in new_rows if r.content.get("type") == "bot"]
-    check("D12-7 单段恰落一行（无 stats-only 空行）", len(bot_rows2) == 1 and pipeline_bridge.collect_plain_text_from_message_parts(bot_rows2[0].content["message"]) == "唯一段", str(len(bot_rows2)))
-    check("D12-8 该行携带 stats（顺延绑定）", bot_rows2[0].content.get("agent_stats", {}).get("token_usage", {}).get("output") == 5)
-    check("D12-9 无 flush 事件（单段无需切段）", all(e["event"] != "flush" for e in chat_service._GENERATIONS[gen2]["buffer"]))
+    check("D12-9 单段恰落一行（无 stats-only 空行）", len(bot_rows2) == 1 and pipeline_bridge.collect_plain_text_from_message_parts(bot_rows2[0].content["message"]) == "唯一段", str(len(bot_rows2)))
+    check("D12-10 该行携带 stats（顺延绑定）", bot_rows2[0].content.get("agent_stats", {}).get("token_usage", {}).get("output") == 5)
+    check("D12-11 无 flush 事件（v0.6.0 已废除）", all(e["event"] != "flush" for e in chat_service._GENERATIONS[gen2]["buffer"]))
+
+
+async def _test_chat_streamed_segments() -> None:
+    print("== D14. 流式+分段（outputPro 时序）：先流式增量全文再段帧，无重复全文行、末段不丢 ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+
+    gen_id = await chat_service.start_generation(plugin, cid, "流式分段")
+    # 流式增量 6 帧拼出「甲乙丙丁戊己」全文，随后 outputPro 切出的两个非流式
+    # 段帧（段1/段2；末段宿主对 STREAMING_FINISH 不发帧，故无段3 帧）
+    stream_frames = [
+        {"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen_id}
+        for ch in "甲乙丙丁戊己"
+    ]
+    await feed_frames(gen_id, [
+        *stream_frames,
+        {"type": "plain", "data": "甲乙丙", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "plain", "data": "丁戊己", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_id},
+    ])
+    entry = chat_service._GENERATIONS[gen_id]
+    await asyncio.wait_for(entry["task"], timeout=10)
+
+    events = [e["event"] for e in entry["buffer"]]
+    check(
+        "D14-1 事件序列 text_delta×8（流式6 + 非流式段帧不再 emit）+ segment×2 + done",
+        events == ["text_delta"] * 6 + ["segment", "segment", "done"],
+        str(events),
+    )
+    segment_events = [e for e in entry["buffer"] if e["event"] == "segment"]
+    check(
+        "D14-2 流式模式段帧 streaming=true 且不再 emit text_delta（防重复上屏）",
+        [(e["data"]["index"], e["data"]["text"], e["data"]["streaming"]) for e in segment_events] == [(0, "甲乙丙", True), (1, "丁戊己", True)],
+        str([e["data"] for e in segment_events]),
+    )
+    bot_rows = [r for r in hm.rows if r.content.get("type") == "bot"]
+    check("D14-3 无重复全文行（一轮恰一条 bot 行）", len(bot_rows) == 1, str(len(bot_rows)))
+    check(
+        "D14-4 行文本 = 段的换行合并（流式原始全文被段合并文本替换）",
+        bot_rows and pipeline_bridge.collect_plain_text_from_message_parts(bot_rows[0].content["message"]) == "甲乙丙\n丁戊己",
+        str(bot_rows[0].content if bot_rows else None),
+    )
+    check(
+        "D14-5 喂入的末段帧不丢（段2 独立成块落库）",
+        bot_rows and "丁戊己" in [p.get("text", "") for p in bot_rows[0].content["message"] if p["type"] == "plain"],
+        str([p for p in bot_rows[0].content["message"] if p["type"] == "plain"] if bot_rows else None),
+    )
+    done = entry["buffer"][-1]["data"]
+    check(
+        "D14-6 done.message_id = 合并行 id + content.segments 写入",
+        bot_rows and done["message_id"] == f"m_{bot_rows[0].id}" and bot_rows[0].content.get("segments") == ["甲乙丙", "丁戊己"],
+        str(done),
+    )
+
+
+async def _test_chat_mixed_stream_segments() -> None:
+    print("== D15. 混合帧序（宿主流式期间工具/插件独立 send，respond/stage.py:271）：无粘接、内容不丢、segments 与行正文一致 ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+
+    # H1：流式增量A + 段帧T1 + 流式增量B + end
+    rows_before = len(hm.rows)
+    gen_id = await chat_service.start_generation(plugin, cid, "混合H1")
+    await feed_frames(gen_id, [
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen_id} for ch in "流式甲乙"],
+        {"type": "plain", "data": "工具发送段", "streaming": False, "chain_type": None, "message_id": gen_id},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen_id} for ch in "流式丙丁"],
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_id},
+    ])
+    entry = chat_service._GENERATIONS[gen_id]
+    await asyncio.wait_for(entry["task"], timeout=10)
+    bot_rows = [r for r in hm.rows[rows_before:] if r.content.get("type") == "bot"]
+    check(
+        "D15-1 独立流式文本保留为段（不再 drop 丢『流式甲乙』）",
+        bot_rows and pipeline_bridge.collect_plain_text_from_message_parts(bot_rows[0].content["message"]) == "流式甲乙\n工具发送段\n流式丙丁",
+        str(bot_rows[0].content if bot_rows else None),
+    )
+    segment_events = [e for e in entry["buffer"] if e["event"] == "segment"]
+    check(
+        "D15-2 独立段/流式段 emit segment（流式段按 index 覆盖 emit 全量；终态拆分文本与刷新后行级 segments 同源）",
+        [(e["data"]["index"], e["data"]["text"], e["data"]["streaming"]) for e in segment_events]
+        == [(0, "流式甲乙", True), (1, "工具发送段", True), (2, "流", True), (2, "流式", True), (2, "流式丙", True), (2, "流式丙丁", True)],
+        str([e["data"] for e in segment_events]),
+    )
+    check(
+        "D15-3 content.segments 与行正文一致（3 段换行 join）",
+        bot_rows and bot_rows[0].content.get("segments") == ["流式甲乙", "工具发送段", "流式丙丁"],
+        str(bot_rows[0].content.get("segments") if bot_rows else None),
+    )
+    check(
+        "D15-4 段模式下流式增量 emit text_delta（段帧之后的新文本无重复上屏风险）",
+        [e["data"]["delta"] for e in entry["buffer"] if e["event"] == "text_delta"][-4:] == ["流", "式", "丙", "丁"],
+        str([e["data"]["delta"] for e in entry["buffer"] if e["event"] == "text_delta"]),
+    )
+
+    # H2：流式A + 段帧T1 + 流式B + 段帧T2 + end（段间换行跨流式段不丢）
+    rows_before = len(hm.rows)
+    gen2 = await chat_service.start_generation(plugin, cid, "混合H2")
+    await feed_frames(gen2, [
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen2} for ch in "流式甲乙"],
+        {"type": "plain", "data": "工具段一", "streaming": False, "chain_type": None, "message_id": gen2},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen2} for ch in "流式丙丁"],
+        {"type": "plain", "data": "工具段二", "streaming": False, "chain_type": None, "message_id": gen2},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen2},
+    ])
+    entry2 = chat_service._GENERATIONS[gen2]
+    await asyncio.wait_for(entry2["task"], timeout=10)
+    rows2 = [r for r in hm.rows[rows_before:] if r.content.get("type") == "bot"]
+    check(
+        "D15-5 跨流式段的段间换行不丢（pending 与 segments[-1] 恒一致，不再依赖失败降级）",
+        rows2 and pipeline_bridge.collect_plain_text_from_message_parts(rows2[0].content["message"]) == "流式甲乙\n工具段一\n流式丙丁\n工具段二",
+        str(rows2[0].content if rows2 else None),
+    )
+    check(
+        "D15-6 content.segments 4 段与行正文一致（无粘接无失配）",
+        rows2 and rows2[0].content.get("segments") == ["流式甲乙", "工具段一", "流式丙丁", "工具段二"],
+        str(rows2[0].content.get("segments") if rows2 else None),
+    )
+
+    # 流式增量多帧拼接同一段（首个 delta 开新段、后续 delta 继续累积，segment 按 index 覆盖 emit）
+    rows_before = len(hm.rows)
+    gen3 = await chat_service.start_generation(plugin, cid, "流式段多帧")
+    await feed_frames(gen3, [
+        {"type": "plain", "data": "独立", "streaming": False, "chain_type": None, "message_id": gen3},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen3} for ch in "流式段文"],
+        {"type": "end", "data": "", "streaming": False, "message_id": gen3},
+    ])
+    entry3 = chat_service._GENERATIONS[gen3]
+    await asyncio.wait_for(entry3["task"], timeout=10)
+    rows3 = [r for r in hm.rows[rows_before:] if r.content.get("type") == "bot"]
+    segment_events3 = [e for e in entry3["buffer"] if e["event"] == "segment"]
+    check(
+        "D15-7 流式增量多帧拼接同一段（后续 delta 继续累积，segment 按 index 覆盖 emit 全量）",
+        rows3
+        and pipeline_bridge.collect_plain_text_from_message_parts(rows3[0].content["message"]) == "独立\n流式段文"
+        and rows3[0].content.get("segments") == ["独立", "流式段文"]
+        and [(e["data"]["index"], e["data"]["text"]) for e in segment_events3] == [(0, "独立"), (1, "流"), (1, "流式"), (1, "流式段"), (1, "流式段文")],
+        str((rows3[0].content.get("segments") if rows3 else None, [e["data"] for e in segment_events3])),
+    )
+    check(
+        "D15-8 段模式下流式增量不并入前段 pending（『独立』段独立成块）",
+        rows3 and "独立\n" in [p.get("text", "") for p in rows3[0].content["message"] if p["type"] == "plain"],
+        str([p for p in rows3[0].content["message"] if p["type"] == "plain"] if rows3 else None),
+    )
+
+
+async def _test_chat_orphan_solidified_segments() -> None:
+    print("== D16. 孤儿固化变体（评审 r2b）：流式文本被中间帧固化进 parts 后段帧才到达，segments 拼接 ≡ 行正文 ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    cid = (await conversation_service.create_conversation(plugin.context, None, None))["cid"]
+    hm = plugin.context.message_history_manager
+
+    def _row_of(rows_before: int):
+        return [r for r in hm.rows[rows_before:] if r.content.get("type") == "bot"]
+
+    # 场景 T（评审探针）：流式'前' → tool_call 帧（固化 plain('前')）→ 独立 send
+    # 段帧'独立文本' → tool_result（固化 plain('独立文本')）→ 流式'后' → end
+    rows_before = len(hm.rows)
+    gen_id = await chat_service.start_generation(plugin, cid, "孤儿T")
+    await feed_frames(gen_id, [
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen_id} for ch in "前"],
+        {"type": "plain", "data": json.dumps({"id": "c1", "name": "search", "args": {}}), "streaming": True, "chain_type": "tool_call", "message_id": gen_id},
+        {"type": "plain", "data": "独立文本", "streaming": False, "chain_type": None, "message_id": gen_id},
+        {"type": "plain", "data": json.dumps({"id": "c1", "result": "r", "ts": 1.0}), "streaming": True, "chain_type": "tool_call_result", "message_id": gen_id},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen_id} for ch in "后"],
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_id},
+    ])
+    entry = chat_service._GENERATIONS[gen_id]
+    await asyncio.wait_for(entry["task"], timeout=10)
+    rows_t = _row_of(rows_before)
+    check(
+        "D16-1 固化 plain 登记为段（无粘接无丢失，行正文 = '前\\n独立文本\\n后'）",
+        rows_t and pipeline_bridge.collect_plain_text_from_message_parts(rows_t[0].content["message"]) == "前\n独立文本\n后",
+        str(rows_t[0].content if rows_t else None),
+    )
+    check(
+        "D16-2 content.segments 与行正文一致（'前' 不再缺席）",
+        rows_t and rows_t[0].content.get("segments") == ["前", "独立文本", "后"],
+        str(rows_t[0].content.get("segments") if rows_t else None),
+    )
+    segment_events = [e for e in entry["buffer"] if e["event"] == "segment"]
+    check(
+        "D16-3 固化块/段帧/流式段均 emit segment（前端终态拆分含全部正文）",
+        [(e["data"]["index"], e["data"]["text"]) for e in segment_events][0:2] == [(0, "前"), (1, "独立文本")]
+        and segment_events[-1]["data"] == {"seq": segment_events[-1]["data"]["seq"], "index": 2, "text": "后", "streaming": True},
+        str([e["data"] for e in segment_events]),
+    )
+
+    # 场景 M'：流式段累积被 actionrow 帧打断（add_part 固化 plain('后')）→ 延续
+    # 增量开新段（不粘接），换行经固化 plain 匹配补齐
+    rows_before = len(hm.rows)
+    gen2 = await chat_service.start_generation(plugin, cid, "孤儿M'")
+    await feed_frames(gen2, [
+        {"type": "plain", "data": "段一", "streaming": False, "chain_type": None, "message_id": gen2},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen2} for ch in "后"],
+        {"type": "actionrow", "data": {"buttons": []}, "streaming": False, "message_id": gen2},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen2} for ch in "继续"],
+        {"type": "end", "data": "", "streaming": False, "message_id": gen2},
+    ])
+    await asyncio.wait_for(chat_service._GENERATIONS[gen2]["task"], timeout=10)
+    rows_m = _row_of(rows_before)
+    check(
+        "D16-4 流式段被中间帧打断后延续增量开新段（'后'与'继续'分段不粘接）",
+        rows_m and pipeline_bridge.collect_plain_text_from_message_parts(rows_m[0].content["message"]) == "段一\n后\n继续",
+        str(rows_m[0].content if rows_m else None),
+    )
+    check(
+        "D16-5 跨 actionrow 固化的段间换行齐备 + segments 一致",
+        rows_m and rows_m[0].content.get("segments") == ["段一", "后", "继续"],
+        str(rows_m[0].content.get("segments") if rows_m else None),
+    )
+
+    # 场景 M（媒体注册成功路径）：流式'前中' → image 帧（add_part 固化
+    # plain('前中')）→ 独立 send 段帧'独立文本' → end
+    hostdir = set_stub_host_data(sandbox) / "attachments"
+    hostdir.mkdir(parents=True, exist_ok=True)
+    (hostdir / "orphan_pic.png").write_bytes(b"pngdata")
+    original_image_preview = attachment_service._image_preview
+    attachment_service._image_preview = lambda path: None
+    try:
+        rows_before = len(hm.rows)
+        gen3 = await chat_service.start_generation(plugin, cid, "孤儿M")
+        await feed_frames(gen3, [
+            *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen3} for ch in "前中"],
+            {"type": "image", "data": "[IMAGE]orphan_pic.png", "streaming": True, "message_id": gen3},
+            {"type": "plain", "data": "独立文本", "streaming": False, "chain_type": None, "message_id": gen3},
+            {"type": "end", "data": "", "streaming": False, "message_id": gen3},
+        ])
+        await asyncio.wait_for(chat_service._GENERATIONS[gen3]["task"], timeout=10)
+    finally:
+        attachment_service._image_preview = original_image_preview
+    rows_m2 = _row_of(rows_before)
+    check(
+        "D16-6 媒体帧固化路径同样登记（add_part 固化的流式文本不缺席）",
+        rows_m2 and pipeline_bridge.collect_plain_text_from_message_parts(rows_m2[0].content["message"]) == "前中\n独立文本",
+        str(rows_m2[0].content if rows_m2 else None),
+    )
+    check(
+        "D16-7 媒体 part 保留穿插 + segments 与行正文一致",
+        rows_m2 and any(p.get("type") == "image" for p in rows_m2[0].content["message"])
+        and rows_m2[0].content.get("segments") == ["前中", "独立文本"],
+        str(rows_m2[0].content.get("segments") if rows_m2 else None),
+    )
+
+    # outputPro 分段回放 + 固化 plain（防御性判定保留）：流式全文被 tool_call
+    # 固化一部分、pending 持有其余，拼接全文以段文本为前缀 → 整体 drop 替换
+    rows_before = len(hm.rows)
+    gen4 = await chat_service.start_generation(plugin, cid, "回放+固化")
+    await feed_frames(gen4, [
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen4} for ch in "甲乙丙"],
+        {"type": "plain", "data": json.dumps({"id": "c2", "name": "t", "args": {}}), "streaming": True, "chain_type": "tool_call", "message_id": gen4},
+        *[{"type": "plain", "data": ch, "streaming": True, "chain_type": None, "message_id": gen4} for ch in "丁戊己"],
+        {"type": "plain", "data": "甲乙丙", "streaming": False, "chain_type": None, "message_id": gen4},
+        {"type": "plain", "data": "丁戊己", "streaming": False, "chain_type": None, "message_id": gen4},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen4},
+    ])
+    await asyncio.wait_for(chat_service._GENERATIONS[gen4]["task"], timeout=10)
+    rows_r = _row_of(rows_before)
+    check(
+        "D16-8 拼接全文前缀匹配仍判回放（无重复全文行，工具段保留）",
+        rows_r and pipeline_bridge.collect_plain_text_from_message_parts(rows_r[0].content["message"]) == "甲乙丙\n丁戊己"
+        and rows_r[0].content.get("segments") == ["甲乙丙", "丁戊己"],
+        str(rows_r[0].content if rows_r else None),
+    )
 
 
 async def _test_stream_replay_no_duplicate() -> None:
@@ -2600,7 +2927,10 @@ def main() -> int:
     asyncio.run(_test_delete_while_generating())
     asyncio.run(_test_sse_ping())
     asyncio.run(_test_chat_segmented_flush())
-    asyncio.run(_test_chat_flush_stats_tools())
+    asyncio.run(_test_chat_segment_stats_tools())
+    asyncio.run(_test_chat_streamed_segments())
+    asyncio.run(_test_chat_mixed_stream_segments())
+    asyncio.run(_test_chat_orphan_solidified_segments())
     asyncio.run(_test_stream_replay_no_duplicate())
     asyncio.run(_test_watch_channel())
     asyncio.run(_test_watch_buffer_cap())

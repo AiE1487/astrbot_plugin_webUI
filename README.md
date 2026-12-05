@@ -133,6 +133,30 @@ v0.5.0 起页面传输/初始化失败（网络异常、服务暂不可达等）
 [提 Issue](https://github.com/AiE1487/astrbot_plugin_webUI/issues)（附 AstrBot
 版本、浏览器控制台 F12 报错截图）。
 
+**Q：安装了输出增强插件 astrbot_plugin_outputPro，分段回复怎么不生效？**
+分段回复在本插件 v0.6.0 起按「一次分段内容一条气泡」显示（WebUI 后端保持一
+轮一条合并历史行，正文为段文本换行合并；历史行附 `segments` 元数据供刷新后
+重切显示）。生效前提：
+
+1. **会话为非流式**（宿主 `provider_settings.streaming_response` 关闭）——
+   outputPro 的分段发生在结果装饰阶段的 `on_decorating_result` 钩子，而宿主
+   4.30.x 的流式 agent 子阶段只向管线 yield 一次（置 STREAMING_FINISH 后无后
+   续 yield，管线不再重入 result_decorate/respond），该钩子流式下从不执行：
+   **流式会话中 outputPro 的分段结构性不生效**（需宿主侧支持，插件侧无法单
+   侧修复，outputPro v2.4.1 起同口径说明）。流式期间工具/插件的独立 send 消
+   息不受影响，WebUI 会把它们作为独立段气泡显示；
+2. **outputPro 的分段步已启用且平台门放行 webchat**——它的 SplitStep 默认
+   支持 webchat 平台，无需额外配置；
+3. **回复没有超过 outputPro 的 `split.max_length` 门**——该门默认 **200** 字，
+   消息正文总字数超过 200 会直接跳过分段（最需要分段的长回复反而不分段）。
+   建议在 outputPro 配置里把 `max_length` 调大（如 2000）或设为 **0**（关闭
+   字数门）。
+
+**Q：为什么分段回复刷新后还是合并成一条？**
+WebUI 后端一轮回复只落一条合并历史行（与官方 WebChat 同源的历史形状），
+`segments` 只是显示元数据；历史页按元数据重切段气泡，旧版本（v0.6.0 之前）
+落库的历史行没有该元数据，刷新后整条显示属预期。
+
 ### 故障排查：无法打开 / 加载 WebUI
 
 | 症状 | 原因 | 处置 |

@@ -21,11 +21,29 @@
   plain+agent_stats -> stats 事件（缓存率/上下文 token）+ 暂存 usage；
   image/file/record/video 帧（宿主已落盘 ``data/attachments/``，宿主不注册
   db）-> 插件注册 db 附件 + 插件索引 + media 事件（契约 meta 实时上屏）；
-  plain 无 chain_type 且**非流式** -> 分段边界：先 flush 上一段落库为独立 bot
-  行并 emit flush{message_id=m_行id}，再积累新帧（宿主分段回复 N 段 = N 行 +
-  N-1 个 flush 事件；末段保留到 end 落库，done.message_id 恒为真实历史行 id；
-  stats 双变量 last_agent_stats/pending_stats 分离，flush 只重置落库绑定）；
-  end -> 末段 bot 历史落库后 done{message_id, usage}；
+  plain 无 chain_type 且**非流式** -> 段帧（v0.6.0）：积累进段数组并 emit
+  segment{index, text, streaming}——非流式模式（本轮无流式增量）照旧 emit
+  text_delta 供前端占位；流式会话中 outputPro 的分段不生效（其
+  on_decorating_result 钩子流式下从不执行：流式 agent 子阶段只 yield 一次，
+  internal.py:192-211 / third_party.py:222-241 置 STREAMING_FINISH 后均无后续
+  yield，scheduler.py:49-70 按 yield 次数重入下游，result_decorate/stage.py:
+  134-137 在钩子循环前对 STREAMING_RESULT return——需宿主侧支持，插件侧无法
+  单侧修复），流式段帧唯一真实来源 = 宿主流式期间工具/插件的独立 send 帧
+  （respond/stage.py:271 实源注释佐证）：首个段帧到达后切换段模式，此后段帧
+  只 emit segment（streaming=true，不再 emit text_delta 防重复上屏）；已存在
+  的流式正文（含中间帧固化进 parts 的 plain）与段帧无包含关系时逐块登记为段
+  （内容不丢），仅当拼接全文以段文本为前缀（outputPro 分段回放，防御性保留）
+  才 drop 替换；
+  plain 无 chain_type 且**流式** -> 增量（未入段模式时照旧积累 + emit
+  text_delta）；段模式下流式增量 = 独立 send 的延续帧：pending 为空（当前段已
+  被中间帧固化）或流式段未开启时结束当前段并把增量开为新段（不并入当前段
+  pending 防粘接），emit text_delta（新文本上屏）+ 按 index 覆盖 emit
+  segment{streaming=true, text=该段已累积全量}；
+  end -> **一轮回复只落一条 bot 合并行**（v0.6.0；宿主分段回复 N 段 = 1 行 +
+  N-1 个 segment 事件）：正文 = 段文本以换行符 join（换行合并；单段/无段保持
+  现有积累语义），工具段照旧穿插 parts，content.segments = 段文本数组（≥2 段
+  时写入，前端刷新后重切显示的纯附加元数据），agent_stats 绑定该行（单变量
+  last_agent_stats，done.usage 取最后一次 stats）；done{message_id, usage}。
 - LLM 错误语义（与官方 WebChat 一致）：provider 错误以 bot 文本透传，不再有
   插件侧 fatal error 事件；本模块只对**传输层异常**（空闲超时、排水循环崩溃）
   写 error 终态；
@@ -229,8 +247,16 @@ def build_bot_history_content(
     message_parts: list[dict],
     *,
     agent_stats: dict | None = None,
+    segments: list[str] | None = None,
 ) -> dict:
-    """构造 bot 平台历史 content（宿主 ``build_bot_history_content`` 同构）。"""
+    """构造 bot 平台历史 content（宿主 ``build_bot_history_content`` 同构）。
+
+    Args:
+        segments: 段文本数组（v0.6.0 段合并行元数据）；仅 ≥2 段时写入
+            ``content["segments"]``——前端刷新后按它重切段气泡显示，为纯附加
+            元数据，不改变 message 正文的换行合并拼接；单段/无段不写（旧行
+            兼容，前端整条渲染）。
+    """
     normalized_parts = normalize_reasoning_message_parts(message_parts)
     content: dict = {"type": "bot", "message": normalized_parts}
     reasoning = extract_reasoning_from_message_parts(normalized_parts)
@@ -238,6 +264,8 @@ def build_bot_history_content(
         content["reasoning"] = reasoning
     if agent_stats:
         content["agent_stats"] = agent_stats
+    if segments and len(segments) >= 2:
+        content["segments"] = list(segments)
     return content
 
 
@@ -297,6 +325,29 @@ class BotMessageAccumulator:
         else:
             self.parts.append({"type": "plain", "text": self.pending_text})
         self.pending_text = ""
+
+    def seal_segment_text(self) -> None:
+        """把当前正文缓冲固化为**独立** plain part（v0.6.0 段合并行组装专用）。
+
+        与 ``_flush_pending_text`` 的宿主语义差异：后者把 pending 合并进 parts
+        末尾已有的 plain part（相邻 plain 合并，D1-20 断言依赖），段合并行要求
+        每段独立成块（段间换行与工具/媒体段穿插的落库形状），故无条件新建
+        plain part。段间换行由 ``append_segment_newline`` 补齐。
+        """
+        if not self.pending_text:
+            return
+        self.parts.append({"type": "plain", "text": self.pending_text})
+        self.pending_text = ""
+
+    def drop_plain_text(self) -> None:
+        """丢弃全部正文内容（v0.6.0：流式原始文本被段合并文本替换）。
+
+        清空正文缓冲并移除已固化的 plain parts（流式增量经工具/媒体帧固化的
+        残留一并清除）；think/tool_call 与媒体等结构化 parts 保留。仅在段模式
+        开启（首个段帧到达）且本轮收到过流式正文增量时调用。
+        """
+        self.pending_text = ""
+        self.parts = [part for part in self.parts if part.get("type") != "plain"]
 
     def _append_think_part(self, text: str) -> None:
         if not text:
@@ -611,6 +662,28 @@ def _safe_basename(filename) -> str:
     return "" if name in ("", ".", "..") else name
 
 
+def append_segment_newline(parts: list[dict], segment_text: str) -> None:
+    """给已固化的上一段 plain part 补段间换行（v0.6.0 段合并行正文契约）。
+
+    段合并行的正文 = 段文本以换行符 join；每段以独立 plain part 落库（工具/
+    媒体段穿插其间），宿主历史读取按 ``"".join(plain.text)`` 拼接正文，因此
+    除末段外每段固化后须补一个换行符。主路径按文本从后向前匹配最近固化的段
+    plain（段逻辑写入保证 ``pending == segment_text``，匹配恒成功）；匹配不到
+    的未预期形状降级为给最后一个未以换行结尾的 plain 补换行（内容不丢，防双
+    重换行），仍无候选则静默跳过。
+    """
+    for part in reversed(parts):
+        if isinstance(part, dict) and part.get("type") == "plain" and part.get("text") == segment_text:
+            part["text"] = f"{segment_text}\n"
+            return
+    for part in reversed(parts):
+        if isinstance(part, dict) and part.get("type") == "plain":
+            text = str(part.get("text") or "")
+            if not text.endswith("\n"):
+                part["text"] = f"{text}\n"
+                return
+
+
 async def consume_generation(
     context: Context,
     cid: str,
@@ -638,13 +711,19 @@ async def consume_generation(
     mgr = webchat_queue_mgr()
     timeout = IDLE_TIMEOUT_SECONDS if idle_timeout is None else float(idle_timeout)
     accumulator = BotMessageAccumulator()
-    # stats 双变量（评审修正 A；对齐 dashboard chat_service.py:1237-1245/:1163-1171）：
-    # last_agent_stats = 最近一次 agent_stats 帧（done.usage 数据源，flush 不重置，
-    # 对齐 dashboard run.agent_stats 语义）；pending_stats = 待落库绑定 stats
-    # （flush 落行后重置，对齐 dashboard save_reply 落行绑定 stats 语义）。若 flush 把
-    # 两者一并清空且 end 前无新 stats 帧，done.usage 会全零。
+    # 段合并状态（v0.6.0：一轮回复只落一条 bot 合并行，flush 逐段落库废止）：
+    # segments = 段文本数组（segment 事件 index/text 与 content.segments 数据源）；
+    # segment_mode = 段模式（首个段帧到达后开启）；
+    # streaming_segment_open = 段模式下当前 pending 是否为流式段累积（后续增量
+    #   继续拼接该段；段帧到达/end 复位）；
+    # saw_streaming_text = 本轮收到过流式正文增量（segment.streaming 判定 +
+    # 流式原始正文替换依据）。stats 单变量 last_agent_stats（原 pending_stats
+    # 双变量为 flush 逐段落库服务，落行点移至 end 后合并为单变量）。
+    segments: list[str] = []
+    segment_mode = False
+    streaming_segment_open = False
+    saw_streaming_text = False
     last_agent_stats: dict = {}
-    pending_stats: dict = {}
     tool_started_at: dict[str, float] = {}
     try:
         while True:
@@ -677,10 +756,9 @@ async def consume_generation(
 
             if chain_type == "agent_stats":
                 last_agent_stats = _parse_json_object(str(data)) or {}
-                pending_stats = last_agent_stats
                 # 暂存 usage（done 事件使用）之外实时上屏统计（缓存率/上下文
                 # token）；坏 JSON/空 dict 不 emit——stats_from_agent_stats({})
-                # 是全零 stats，前端会渲染「上下文 0」（暂存逻辑不变，空 dict 照旧存储）
+                # 是全零 stats，前端会渲染「上下文 0」（空 dict 照旧存储）
                 if last_agent_stats:
                     emit("stats", stats_from_agent_stats(last_agent_stats))
                 continue
@@ -728,34 +806,125 @@ async def consume_generation(
                     # provider_settings.streaming_response，宿主关闭流式时非流式
                     # 整段帧走此分支（全文一次 text_delta）
                     #
-                    # 分段落库（v0.5.0 条目7，评审修正 B「先 flush 再 accumulate」）：
-                    # 宿主分段回复（result_decorate 切块 + respond 逐段 send）在非
-                    # 流式模式下产生 N 个 plain(streaming=False, chain_type=None)
-                    # 帧 + 1 个 end 帧，本分支此前的「替换」语义会把历史正文覆盖到
-                    # 只剩末段。现改为：非流式正文帧到达时先把上一段（含工具段）
-                    # flush 落为独立 bot 行并 emit flush{message_id}（save 返回
-                    # None 时不得 emit），再积累新帧——N 段 = N 行历史 + N-1 个
-                    # flush 事件，末段保留到 end 落库，done.message_id 恒为真实
-                    # 历史行 id（随机兜底分支结构性不可达，与条目6 前端按
-                    # message_id 幂等合并精确衔接）。判据对齐 dashboard
-                    # chat_service.py:1326-1331（非流式 + chain_type 不属
-                    # tool_call/tool_call_result）——reasoning/tool_call/
-                    # tool_call_result 帧已由上方分支结构排除、不触发切段；flush
-                    # 只在有内容时落行（agent_stats 帧先于正文帧到达的真实时序下，
-                    # 不为空累积器造 stats-only 空行，stats 绑定顺延到首个有内容
-                    # 的行，避免拆行后 stats 双计）。
-                    if not streaming and accumulator.has_content():
-                        saved_row = await save_bot_history(
-                            context, cid, accumulator, pending_stats, turn_id
-                        )
-                        row_id = getattr(saved_row, "id", None) if saved_row is not None else None
-                        if row_id:
-                            emit("flush", {"message_id": f"m_{row_id}"})
-                            pending_stats = {}  # 仅重置落库绑定（last_agent_stats 保留供 done.usage）
-                        accumulator = BotMessageAccumulator()
-                    accumulator.add_plain(text, chain_type=None, streaming=streaming)
-                    if text:
-                        emit("text_delta", {"delta": text})
+                    # 段帧（v0.6.0 契约，取代 v0.5.0 的 flush 逐段落库）：非流式
+                    # 正文帧（plain, streaming=False, chain_type 不属
+                    # reasoning/tool_call/tool_call_result/agent_stats——上方分支
+                    # 已结构排除）= 一段。宿主分段回复（outputPro on_decorating_result
+                    # 切块 + respond 逐 comp send；platform_settings.segmented_reply
+                    # 与之不可区分，统一按段帧处理）每段产生
+                    # plain(streaming=False, chain_type=None) 帧。一轮回复只落一条
+                    # bot 合并行：段帧积累进 segments 数组（不经落库），end 时正文
+                    # = 段文本换行 join、工具段照旧穿插 parts。
+                    #
+                    # 流式增量与段帧交错（宿主对流式期间工具/插件 send 设计了独立
+                    # 响应机制，respond/stage.py:271 实源注释 "Tool/plugin sends
+                    # during generation are independent responses"，此类帧序真实
+                    # 可达；流式 agent 子阶段只 yield 一次——internal.py:192-211/
+                    # third_party.py:222-241 置 STREAMING_FINISH 后均无后续 yield，
+                    # scheduler.py:49-70 按 yield 次数重入下游，故 outputPro 的
+                    # on_decorating_result 钩子流式下从不执行、其分段在流式会话
+                    # 中不生效——流式段帧只来自独立 send）：
+                    # - 首个段帧到达（段模式切换点）：把已存在的流式正文（中间帧
+                    #   固化进 parts 的 plain + pending）按序拼成全文判定——以段
+                    #   文本为前缀（outputPro 分段回放，防御性保留）整体 drop，段
+                    #   合并文本替换（防重复全文行）；否则逐块登记为段（固化 plain
+                    #   保持 parts 穿插位置原地登记并补换行，pending 原样固化登
+                    #   记）——内容不丢，content.segments 拼接 ≡ 行正文；
+                    # - 段模式下的流式增量：pending 为空（当前段已被中间帧固化）或
+                    #   流式段未开启（pending 是上一段帧文本）时结束当前段并开新段
+                    #   （绝不并入当前段 pending——防无分隔符粘接），增量照旧 emit
+                    #   text_delta 上屏（段帧之后的增量是新文本，无重复上屏风险），
+                    #   并按 index 覆盖 emit segment{streaming:true}（text=该段已
+                    #   累积全量）供终态拆分与刷新后行级 segments 精确衔接；
+                    # - 段模式下的段帧：只 emit segment{streaming:true} 不再 emit
+                    #   text_delta（防重复上屏）。
+                    if streaming:
+                        saw_streaming_text = True
+                        if segment_mode:
+                            if text and (not accumulator.pending_text or not streaming_segment_open):
+                                # 开新流式段：pending 为空说明当前段已被中间帧固化
+                                # （reasoning/tool_call/tool_call_result/媒体/
+                                # actionrow 的 _flush_pending_text/add_part 路径）
+                                # 或尚未开始；pending 非空且流式段未开说明它是上一
+                                # 段帧文本（未固化）。两种情况都先结束当前段（独立
+                                # 成块 + 段间换行）再以本增量开新段
+                                accumulator.seal_segment_text()
+                                append_segment_newline(accumulator.parts, segments[-1])
+                                segments.append("")
+                                streaming_segment_open = True
+                            accumulator.add_plain(text, chain_type=None, streaming=True)
+                            if streaming_segment_open:
+                                segments[-1] = accumulator.pending_text  # 权威文本同步
+                            if text:
+                                emit("text_delta", {"delta": text})
+                            if text and accumulator.pending_text:
+                                emit(
+                                    "segment",
+                                    {
+                                        "index": len(segments) - 1,
+                                        "text": accumulator.pending_text,
+                                        "streaming": True,
+                                    },
+                                )
+                        else:
+                            accumulator.add_plain(text, chain_type=None, streaming=True)
+                            if text:
+                                emit("text_delta", {"delta": text})
+                    else:
+                        if not segment_mode:
+                            segment_mode = True
+                            # 段模式切换点：已存在的流式正文 = 中间帧固化进 parts
+                            # 的 plain（按 parts 顺序）+ pending
+                            solidified = [
+                                str(part.get("text") or "")
+                                for part in accumulator.parts
+                                if isinstance(part, dict) and part.get("type") == "plain"
+                            ]
+                            full_streamed = "".join(solidified) + accumulator.pending_text
+                            if full_streamed and full_streamed.startswith(text):
+                                # outputPro 分段回放（流式全文以段文本为前缀，防御
+                                # 性保留该判定）：流式原始正文被段合并文本替换
+                                # （think/tool parts 与媒体段保留）
+                                accumulator.drop_plain_text()
+                            elif full_streamed:
+                                # 独立流式文本（与段帧无包含关系）：逐块登记为段，
+                                # 不丢失——固化 plain 保持 parts 穿插位置原地登记
+                                # 并补段间换行（该块必然后继段帧文本），pending
+                                # 原样固化登记；content.segments 拼接 ≡ 行正文
+                                for solid_text in solidified:
+                                    segments.append(solid_text)
+                                    append_segment_newline(accumulator.parts, solid_text)
+                                    emit(
+                                        "segment",
+                                        {"index": len(segments) - 1, "text": solid_text, "streaming": True},
+                                    )
+                                if accumulator.pending_text:
+                                    orphan = accumulator.pending_text
+                                    accumulator.seal_segment_text()
+                                    append_segment_newline(accumulator.parts, orphan)
+                                    segments.append(orphan)
+                                    emit(
+                                        "segment",
+                                        {"index": len(segments) - 1, "text": orphan, "streaming": True},
+                                    )
+                        else:
+                            # 上一段独立成块 + 段间换行（换行合并正文契约；上一段
+                            # 可能是段帧文本或流式段累积，pending 恒等于
+                            # segments[-1]，换行匹配不依赖失败降级）
+                            accumulator.seal_segment_text()
+                            append_segment_newline(accumulator.parts, segments[-1])
+                        streaming_segment_open = False  # 段帧开启新段（pending 随后替换写入）
+                        segments.append(text)
+                        accumulator.add_plain(text, chain_type=None, streaming=False)  # 替换语义写入新段
+                        index = len(segments) - 1
+                        if saw_streaming_text:
+                            # 流式模式段帧：流式增量已上屏，只发段定界事件
+                            emit("segment", {"index": index, "text": text, "streaming": True})
+                        else:
+                            # 非流式模式：照旧 emit text_delta 供前端占位
+                            if text:
+                                emit("text_delta", {"delta": text})
+                            emit("segment", {"index": index, "text": text, "streaming": False})
             elif frame_type in _MEDIA_FRAME_PREFIXES:
                 # 宿主已自行落盘 data/attachments/（webchat_event.py:143-210 实源，
                 # 宿主不注册 db）：插件解析文件名 -> db.insert_attachment -> 插件索引
@@ -771,11 +940,18 @@ async def consume_generation(
             elif frame_type == "actionrow" and isinstance(data, dict):
                 accumulator.add_part({"type": "actionrow", **data})  # 历史忠实（无 SSE 映射）
             elif frame_type == "end":
-                # 管道收尾（scheduler.py:143 event.send(None)）：末段保留至此
-                # 落库（修正 B：非流式多段时 done.message_id = 真实末行 id），bot
-                # 历史落库后 done；usage 取 last_agent_stats（flush 不重置它，
-                # end 前无新 stats 帧也不会全零）
-                saved_row = await save_bot_history(context, cid, accumulator, pending_stats, turn_id)
+                # 管道收尾（scheduler.py:143 event.send(None)）：v0.6.0 段合并
+                # 行落库——一轮回复只落一条 bot 行（正文 = 段文本换行 join，末段
+                # 仍在正文缓冲待固化；done.message_id = 该合并行真实历史行 id），
+                # 落库后 done；usage 取 last_agent_stats（end 前无新 stats 帧也
+                # 不会全零）。段模式下末段经 seal_segment_text 独立成块（绕开
+                # _flush_pending_text 的相邻 plain 合并语义，防止末段被吞进上一
+                # 段的 plain）；无段时保持现有积累语义不变
+                if segments:
+                    accumulator.seal_segment_text()
+                saved_row = await save_bot_history(
+                    context, cid, accumulator, last_agent_stats, turn_id, segments=segments
+                )
                 row_id = getattr(saved_row, "id", None) if saved_row is not None else None
                 message_id = f"m_{row_id}" if row_id else f"m_{uuid.uuid4().hex}"
                 usage = usage_from_agent_stats(last_agent_stats)
@@ -845,8 +1021,12 @@ async def save_bot_history(
     accumulator: BotMessageAccumulator,
     agent_stats: dict,
     turn_id: str | None,
+    segments: list[str] | None = None,
 ):
     """bot 历史落库（宿主 ``save_bot_message`` 同款，chat_service.py:929-968 实源）。
+
+    Args:
+        segments: 段文本数组（v0.6.0 段合并行；≥2 段时写入 content.segments）。
 
     Returns:
         平台历史记录（含自增 id，供 done.message_id）；无内容或失败返回 None。
@@ -854,7 +1034,7 @@ async def save_bot_history(
     parts = accumulator.build_message_parts(include_pending_tool_calls=True)
     if not (accumulator.has_content() or agent_stats):
         return None
-    content = build_bot_history_content(parts, agent_stats=agent_stats or None)
+    content = build_bot_history_content(parts, agent_stats=agent_stats or None, segments=segments)
     try:
         return await message_history_manager(context).insert(
             platform_id=UMO_PLATFORM,

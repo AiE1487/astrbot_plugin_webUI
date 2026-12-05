@@ -2,12 +2,17 @@
 
 契约（对接契约 v2 §SSE / UserPlan §3.2）：
 - 事件类型：reasoning_delta / text_delta / tool_call / tool_result / media /
-  stats / done / stopped / error / flush / watch_message；终态三类 =
+  stats / done / stopped / error / segment / watch_message；终态三类 =
   done / stopped / error(fatal=True)；
-- ``flush``（分段落库边界）：宿主非流式模式下每个非流式正文 plain 帧结束一段，
-  上一段落库为独立 bot 行后 emit，载荷 ``{"message_id": "m_<行id>"}``（真实
-  历史行 id，与 done.message_id 同源；SSE 全量重放会重复送达，前端必须按
-  message_id 幂等处理）；
+- ``segment``（段定界，v0.6.0 取代 ``flush`` 逐段落库边界）：非流式正文
+  plain 帧即一段，载荷 ``{"index": <段序号 0 起>, "text": <该段权威显示文本>,
+  "streaming": <是否流式模式>}``。非流式模式（streaming=false）前端据此定格
+  段气泡；流式模式（streaming=true）= 宿主流式期间工具/插件的独立 send 段帧
+  （outputPro 的分段在流式会话中不生效——其 on_decorating_result 钩子流式下
+  从不执行，需宿主侧支持），前端只记录段文本（流式延续增量按 index 覆盖）、
+  占位不动。一轮回复只落一条 bot 合并行（done.message_id = 合并行 id），SSE
+  全量重放会重复送达，前端按 index 覆盖写入即幂等（onStreamReset 清空后由重
+  放重建）；
 - ``watch_message``（主动消息实时上屏）：ws_sub_ 被动 watch 通道的独立消息
   事件，载荷 ``{"cid", "message": {id, role, text, ts, attachments?}}``，每条
   主动消息（宿主每次独立 send 的 complete 帧为边界）恰一事件；
@@ -33,7 +38,7 @@ EVENT_TYPES = (
     "tool_result",
     "media",
     "stats",
-    "flush",
+    "segment",
     "done",
     "stopped",
     "error",

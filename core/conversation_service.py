@@ -447,6 +447,13 @@ async def _map_platform_row(row, data_dir) -> dict | None:
         agent_stats = content.get("agent_stats")
         if isinstance(agent_stats, dict) and agent_stats:
             message["stats"] = pipeline_bridge.stats_from_agent_stats(agent_stats)
+        # 段合并行元数据（v0.6.0）：content.segments（≥2 段时由 pipeline_bridge
+        # 写入）透传为消息字段，前端渲染历史时按它重切 N 个段气泡（id
+        # m_<行id>:<index>，与 live 终态段气泡精确衔接）；正文 text 保持换行
+        # 合并拼接不变，segments 为纯显示元数据
+        segments = content.get("segments")
+        if isinstance(segments, list) and len(segments) >= 2:
+            message["segments"] = [str(seg) for seg in segments if isinstance(seg, str)]
     return message
 
 

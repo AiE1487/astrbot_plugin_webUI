@@ -15,6 +15,9 @@
  *   同步（refs 只随 text_delta 进入正文，无需独立节流通道）；
  * - 可选头像（uiSettings.showAvatars，默认关闭）：AI 用人格头像/人格名首字徽标，
  *   用户用自定义头像/图标；时间戳与 TOKENS 用量可经设置面板开关；
+ * - 段合并行拆分（v0.6.0）：消息带 segments 元数据（≥2 段）时拆为 N 个段气泡
+ *   （一段一条，id = m_<行id>:<index>，整轮修饰挂末段），与 live 终态段气泡
+ *   精确衔接；
  * - 无会话空态仅提示「暂无对话」（默认人格自动建会话，无需选人格组件）；
  * - 历史分页向上 prepend（页+1），滚动位置保持。
  */
@@ -577,6 +580,47 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     return wrap;
   }
 
+  /* ── 段合并行拆分（v0.6.0） ─────────────────────────── */
+
+  /**
+   * 段合并行拆分：消息带 segments 元数据（后端 ≥2 段时透传 content.segments）
+   * 时拆为 N 个段气泡（一段一条；id = m_<行id>:<index>，与 live 终态段气泡
+   * 精确衔接），否则原样返回（整条渲染）。整轮修饰（reasoning/tools/
+   * attachments/usage/stats/stopped/error）挂末段——与 store 终态段气泡构造
+   * （segmentTerminalMessage）同构；stats/usage 挂末段为最小改动选择（行级
+   * 修饰在多段下逐段重复渲染，且 usage 脚注/统计恢复以「最近一条带 stats 的
+   * 消息」为准，末段即该行最后落点）。正文 text 保持换行合并拼接，拆分仅
+   * 消费 segments 显示元数据，不改正文数据。
+   * @param {any} msg 归一化消息
+   * @returns {any[]} 段气泡消息数组（长度恒 ≥1）
+   */
+  function splitSegmentedMessage(msg) {
+    const segments = msg?.segments;
+    if (msg?.role !== "assistant" || !Array.isArray(segments) || segments.length < 2) {
+      return [msg];
+    }
+    return segments.map((text, index) => {
+      const piece = /** @type {any} */ ({
+        ...msg,
+        id: `${msg.id}:${index}`,
+        text: String(text ?? ""),
+        segments: null,
+      });
+      if (index < segments.length - 1) {
+        piece.reasoning = null;
+        piece.tools = [];
+        piece.attachments = [];
+        piece.usage = null;
+        piece.stats = null;
+        piece.stopped = false;
+        piece.error = null;
+        piece.errorCode = "";
+        piece.failed = false;
+      }
+      return piece;
+    });
+  }
+
   /* ── 空态 ───────────────────────────────────────────── */
 
   /** 无会话空态（W4）：只提示暂无对话；发送即以宿主默认人格建会话，不再展示人格速选卡。 */
@@ -633,7 +677,9 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     if (messages.length === 0) {
       flow.appendChild(buildEmptyConversation(cid));
     } else {
-      for (const msg of messages) flow.appendChild(buildMessage(msg));
+      for (const msg of messages) {
+        for (const piece of splitSegmentedMessage(msg)) flow.appendChild(buildMessage(piece));
+      }
     }
 
     if (switched) {
@@ -730,7 +776,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
         reasoningBodyEl.scrollTop = reasoningBodyEl.scrollHeight;
       }
     } else if (refs.reasoningBlock && !stream.reasoning && !stream.reasoningActive) {
-      // flush（v0.5.0 条目7）后新占位无思考内容：隐藏残留块并复位开合，
+      // segment（v0.6.0）定界后占位无思考内容：隐藏残留块并复位开合，
       // 使下一段思考由收→开时仍能强制滚底建立跟随态
       refs.reasoningBlock.style.display = "none";
       refs.reasoningBlock.classList.remove("is-open");

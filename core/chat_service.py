@@ -10,8 +10,8 @@
 - 同会话 single-flight：发送前检查该 cid 是否有进行中任务，有则 409
   session_busy；全局并发上限实时读配置 ``max_concurrent_generations``，满则
   409 concurrency_limit；
-- SSE 事件：reasoning_delta/text_delta/tool_call/tool_result/media/stats/
-  done{message_id,usage}/stopped/error；seq 从 0 单调、订阅即全量重放；
+- SSE 事件：reasoning_delta/text_delta/segment/tool_call/tool_result/media/
+  stats/done{message_id,usage}/stopped/error；seq 从 0 单调、订阅即全量重放；
 - **stop 先落 stopped 终态**再 ``request_agent_stop_all(umo)`` 优雅中止，
   **不再 cancel 消费任务**（等 end 帧自然收尾，部分回复照常落平台历史）；
   未知/过期 gen_id -> 404（routes 映射）；
@@ -381,7 +381,7 @@ async def iter_events(gen_id: str, after_seq: int = 0):
             for item in sse.buffer_replay(entry["buffer"], cursor):
                 # cursor 语义 = 「期望收到的下一个 seq」（sse.buffer_replay 契约）：
                 # 必须推进到 seq+1，否则每次唤醒都会重投上一条末尾事件
-                # （非终态订阅的重复 text_delta/flush——修复回归见 N3 组）
+                # （非终态订阅的重复 text_delta/segment——修复回归见 D13 组）
                 cursor = item["data"]["seq"] + 1
                 yield item
             if entry["finished"]:

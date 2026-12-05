@@ -1,5 +1,96 @@
 # 更新日志
 
+## v0.6.0（2026-12-05）
+
+分段回复契约重构：「一次分段内容一条消息；后端保持一轮一条合并行」（SSE
+`flush` 事件废止，新 `segment` 事件 + 单行合并落库 + `content.segments` 元数
+据）——非流式分段（outputPro / platform_settings.segmented_reply，真实可达）
+从逐段落库改为一轮一条合并行；流式会话中 outputPro 分段不生效（宿主结构性限
+制，见下），流式段帧处理服务真实来源「流式期间工具/插件独立 send」；并修复
+桩宿主包缺 `astrbot.api.util` 导致的自测中断。
+
+- **SSE 契约变更：`flush` → `segment`（后端 core/pipeline_bridge.py + core/sse.py）**：
+  v0.5.x 的逐段落库（N 段 = N 行 bot 历史 + N-1 个 `flush{message_id}` 事件）
+  与 v0.6.0 初版的流式分支都建立在一个错误前提上——以为 outputPro 的分段在流
+  式会话可达。宿主实源独立复核确认（4.30.3）其**结构性不可达**：流式 agent
+  子阶段只 yield 一次（`internal.py:192-211` / `third_party.py:222-241` 置
+  `STREAMING_FINISH` 后均无后续 yield，`:255-280` 的 yield 属非流式处理器），
+  `scheduler.py:49-70` 按 yield 次数重入下游，故 result_decorate/respond 对
+  `STREAMING_FINISH` 永不重入（respond/stage.py:205-210 的跳过分支不可达），
+  且 `STREAMING_RESULT` 那一次 result 无 chain，result_decorate/stage.py:134-137
+  在钩子循环前 return——**outputPro 的 on_decorating_result 钩子流式下从不执
+  行，流式会话中其分段不生效**（需宿主侧支持，插件侧无法单侧修复；outputPro
+  v2.4.1 已同口径说明）。流式段帧唯一真实来源 = 宿主流式期间工具/插件的独立
+  send 帧（respond/stage.py:271 实源注释 "Tool/plugin sends during generation
+  are independent responses."；v0.5.3 的 flush 逐段落库下此类文本各自成行可
+  见，v0.6.0 初版会把段帧前的流式文本整体 drop 丢内容）。现改为：
+  - 新事件 `segment`，载荷 `{index, text, streaming}`（index 段序号 0 起、
+    text 该段权威显示文本、streaming 标记是否流式模式），非终态，SSE 全量重
+    放语义不变（前端按 index 覆盖写入幂等）；
+  - 非流式正文帧（plain, streaming=False）= 段帧：照旧 emit `text_delta` 供
+    前端占位 + emit `segment{streaming:false}`；
+  - 流式模式：流式增量照旧积累与 emit `text_delta`；首个段帧到达后切换段模
+    式——此后段帧只 emit `segment{streaming:true}` 不再 emit `text_delta`
+    （防重复上屏）；首个段帧把已存在的流式正文（含中间帧固化进 parts 的
+    plain + pending）与段帧文本比对——无包含关系（独立 send 文本）则逐块登记
+    为段不丢内容，仅当拼接全文以段文本为前缀（outputPro 分段回放，防御性保
+    留该判定）才整体替换；
+  - 「宿主自身分段回复（platform_settings.segmented_reply）」与独立 send 段
+    帧不可区分——统一按段帧处理；
+  - **流式增量与段帧交错**（独立 send 帧序真实可达；评审修复）：段模式中的流
+    式增量在 pending 为空（当前段已被 reasoning/tool_call/媒体/actionrow 等
+    中间帧固化）或流式段未开启时结束当前段并开为新段（绝不并入当前段 pending
+    防无分隔符粘接），emit text_delta（段帧之后的新文本无重复上屏风险）+ 按
+    index 覆盖 emit segment{streaming:true, text=该段已累积全量}（前端按
+    index 覆盖写入，终态拆分与刷新后行级 segments 精确衔接）；段间换行不再依
+    赖文本精确匹配（pending 与 segments[-1] 恒一致，另留未预期形状的兜底补换
+    行）。
+- **一轮一条合并行（后端 core/pipeline_bridge.py）**：`end` 帧落库从「末段一
+  行」改为「整轮一行」——正文 = 段文本以换行符 join（`append_segment_newline`
+  补段间换行，段独立成块经 `BotMessageAccumulator.seal_segment_text` 绕开宿主
+  相邻 plain 合并语义；单段/无段保持现有积累语义），工具段照旧穿插 parts，
+  `content.segments` = 段文本数组（≥2 段时写入，纯附加显示元数据，不改变正文
+  拼接），agent_stats 绑定该行（原 flush 双变量 last_agent_stats/pending_stats
+  简化为单变量），`done{message_id, usage}` 语义不变（usage 取最后一次 stats，
+  message_id 恒为合并行真实 id）。停止/超时/级联删除路径行为不变；watch_service
+  不涉及（主动消息通道不经过 result_decorate，无分段）。
+- **历史出参透传（后端 core/conversation_service.py）**：`page_history`（与
+  routes 历史端点）把 bot 行 `content.segments` 透传为消息字段 `segments`
+  （≥2 段），前端刷新后据此重切段气泡显示；正文 text 保持换行合并拼接不变。
+- **前端段气泡（views/chat/js/store.js + components/message.js）**：
+  - `segment` 处理取代 `flush`：streaming=false → 定格当前占位为段气泡（临时
+    id `seg:<genId>:<index>`，入 `stream.segments`）并清空占位；streaming=true
+    → 只把 text 记入 `stream.segments`（占位不动——流式增量已在上屏；流式延
+    续增量按 index 覆盖）。SSE 重订阅全量重放的重复 segment 按 index 覆盖写
+    入幂等（onStreamReset 清空后由重放重建）；
+  - 终态 done：本轮 segments 非空 → 该行渲染为 N 个段气泡（幂等合并 id =
+    `m_<行id>:<index>`，与刷新后重切精确衔接），不追加整条合并气泡；否则行为
+    不变；stopped/error 照旧（已定格段并入历史 + 整条消息）；
+  - 历史渲染：消息带 segments 元数据（≥2 段）→ 拆为 N 个段气泡（同 id 规则
+    `m_<行id>:<index>`，一段一条）；整轮修饰（reasoning/tools/attachments/
+    usage/stats/stopped/error）挂末段——与终态段气泡构造同构（stats/usage 挂
+    末段为最小改动选择，行级修饰在多段下会逐段重复渲染）。
+- **测试桩修复（tests/stub/astrbot/api/util.py 新增）**：桩宿主包缺
+  `astrbot.api.util`，attachment_service.host_attachments_dir 的
+  `from astrbot.api.util import get_astrbot_data_path` 失败即抛
+  HostStorageUnavailableError，媒体帧注册全被跳过——D7 媒体组用例连挂并在
+  selftest 统计前崩溃退出（测试基建失效，真实宿主有 `astrbot.api.util`）。
+  桩 re-export 桩版 `get_astrbot_data_path`（来自
+  tests/stub/astrbot/core/utils/astrbot_path.py）后 D7 全组恢复。
+- **自测更新（tests/selftest.py）**：D11/D12 重写为新契约（非流式 3 段帧 =
+  1 行 + 3 个 segment 事件 + done.message_id = 合并行 id + content.segments
+  断言；工具段穿插跨工具段的段间换行；单段不写 segments；stats 绑定合并行）；
+  新增 D14 流式+分段用例（先流式增量全文再段帧）断言无重复全文行、喂入的末
+  段帧不丢、行文本 = 段的换行合并；新增 D15 混合帧序组（独立 send 的纯文本
+  交错：无粘接、内容不丢、segments 与行正文一致）与 D16 孤儿固化变体组（流式
+  文本被 tool_call/媒体/actionrow 等中间帧固化进 parts 后段帧才到达：固化
+  plain 逐块登记为段、content.segments 拼接 ≡ 行正文、流式段被中间帧打断后
+  延续增量开新段）；C20-2 历史出参 segments 透传断言；其余既有断言保持通过。
+- **与 outputPro 联动说明（README 增补）**：分段回复生效条件（**非流式会话**
+  ——流式下 outputPro 分段结构性不生效、流式期间独立 send 消息照常显示；
+  平台门默认放行 webchat；`split.max_length` 默认 200 会跳过超长回复分段，
+  建议按需调大或设 0）。
+
 ## v0.5.3（2026-12-05）
 
 AI 名称显示人格名修复（后端 + 前端）。

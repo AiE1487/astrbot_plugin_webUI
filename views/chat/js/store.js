@@ -22,12 +22,18 @@
  *
  * 流式状态机（单条生成）：
  *   sending → streaming（reasoning/text/tool 事件持续合入）
- *   → flush（分段落库边界，v0.5.0 条目7）：当前积累定格为独立分段消息
- *     （stream.flushed，真实历史行 id），后续 delta 归入新占位；SSE 全量重放
- *     会重复送达 flush，按 message_id 幂等处理
- *   → 终态 done：构造完整 assistant 消息入历史（与已加载历史行按 id 幂等合并
- *     ——done.message_id 与历史行 id 同源，防「刷新后出现两个回复」条目6）
- *   → 终态 stopped：保留部分文本 + stopped 徽标
+ *   → segment（段定界，v0.6.0 取代 v0.5.0 flush；后端一轮回复只落一条 bot
+ *     合并行）：streaming=false 段帧定格当前占位为段气泡（临时 id
+ *     seg:<genId>:<index>，入 stream.segments）并清空占位；streaming=true 段帧
+ *     只把 text 记入 stream.segments（占位不动——流式增量已在上屏，防重复；
+ *     段模式中的流式增量由后端开新段并按 index 覆盖 emit segment 全量文本）。
+ *     SSE 重订阅从 seq=0 全量重放会重复送达 segment，按 index 覆盖写入幂等
+ *     （onStreamReset 清空后由重放重建）
+ *   → 终态 done：本轮 segments 非空 → 该行渲染为 N 个段气泡（幂等合并 id =
+ *     m_<行id>:<index>，与刷新后按 segments 元数据重切精确衔接），不追加整条
+ *     合并气泡；否则构造完整 assistant 消息入历史（与已加载历史行按 id 幂等
+ *     合并——done.message_id 与历史行 id 同源，防「刷新后出现两个回复」条目6）
+ *   → 终态 stopped：已定格段照旧并入历史 + 保留部分文本 + stopped 徽标
  *   → 终态 error(fatal)：错误面板；code=model_not_multimodal 用专门文案并标记失败
  *
  * watch 订阅（v0.5.0 条目4）：GET watch 单连接收全部会话的主动消息
@@ -102,6 +108,12 @@ function normalizeMessage(raw) {
     error: raw?.error ? String(raw.error) : null,
     // 失败分类：后端占位写 error_code（下划线），本地流式终态写 errorCode（驼峰）
     errorCode: String(raw?.errorCode ?? raw?.error_code ?? ""),
+    // 段合并行元数据（v0.6.0）：后端 ≥2 段时透传 content.segments，渲染层按它
+    // 重切 N 个段气泡（message.js splitSegmentedMessage）；正文 text 保持换行
+    // 合并拼接不变，segments 为纯显示元数据
+    segments: Array.isArray(raw?.segments) && raw.segments.length >= 2
+      ? raw.segments.map((item) => String(item ?? ""))
+      : null,
     stopped: Boolean(raw?.stopped),
     // failed 可由分类 code 派生（如刷新恢复 model_not_multimodal 的专属文案）
     failed: Boolean(raw?.failed) || String(raw?.error_code ?? raw?.errorCode ?? "") === "model_not_multimodal",
@@ -115,8 +127,8 @@ function normalizeMessage(raw) {
  * 追加。done.message_id 与 GET history/<cid> 返回的该行 id 精确相等（同为
  * "m_<平台行id>"，契约同源），刷新恢复场景下重放重建的终态消息与已加载历史
  * 行碰撞时替换而非再 push——此前无条件 push 产生第二条同文本消息（再刷新
- * 才消失，条目6 稳定复现根因）。供终态合并、flush 分段定格与 watch 主动
- * 消息共用。
+ * 才消失，条目6 稳定复现根因）。供终态合并、段气泡升级（v0.6.0，段合并行
+ * id m_<行id>:<index> 与刷新后重切精确衔接）与 watch 主动消息共用。
  * @param {{messages: any[]}} history @param {any} raw
  */
 function mergeMessageById(history, raw) {
@@ -125,6 +137,41 @@ function mergeMessageById(history, raw) {
   if (index >= 0) history.messages[index] = normalized;
   else history.messages.push(normalized);
   return normalized;
+}
+
+/**
+ * 段合并行终态段气泡（v0.6.0）：从整条终态消息派生第 index 段（id =
+ * m_<行id>:<index>，与刷新后历史行按 segments 元数据重切的气泡 id 精确衔接）。
+ * 整轮修饰（reasoning/tools/attachments/usage/stats/stopped/error）挂末段——
+ * 与刷新后行级拆分渲染（message.js splitSegmentedMessage）同构；stats/usage
+ * 挂末段为最小改动选择（行级 stats 在多段下会逐段重复渲染）。
+ * @param {any} base streamToMessage 产出的整条终态消息（修饰来源）
+ * @param {number} index 段序号（0 起）
+ * @param {string} rowId 合并行 id（done.message_id）
+ * @param {Array<{index: number, text: string, streaming: boolean, ts?: string}|undefined>} segments 段数组
+ */
+function segmentTerminalMessage(base, index, rowId, segments) {
+  const segment = segments[index] ?? {};
+  const message = /** @type {any} */ ({
+    id: `${rowId}:${index}`,
+    role: "assistant",
+    ts: base.ts,
+    text: String(segment.text ?? ""),
+  });
+  if (index === segments.length - 1) {
+    if (base.reasoning) message.reasoning = base.reasoning;
+    if (Array.isArray(base.tools) && base.tools.length > 0) message.tools = base.tools;
+    if (Array.isArray(base.attachments) && base.attachments.length > 0) message.attachments = base.attachments;
+    if (base.usage) message.usage = base.usage;
+    if (base.stats) message.stats = base.stats;
+    if (base.stopped) message.stopped = true;
+    if (base.error) {
+      message.error = base.error;
+      message.errorCode = base.errorCode;
+      message.failed = base.failed;
+    }
+  }
+  return message;
 }
 
 /**
@@ -138,8 +185,10 @@ function mergeMessageById(history, raw) {
  * @property {boolean} textActive 正文流式进行中（打字光标依据）
  * @property {any[]} tools
  * @property {any[]} attachments 流中收到的附件元数据（media 事件；渲染代理消费 streamView.attachments）
- * @property {any[]} flushed 已定格分段（flush 事件 → 独立 bot 行消息，真实行 id "m_<row>"）
- * @property {Set<string>} flushedIds 已处理的 flush message_id（重放幂等键）
+ * @property {Array<{index: number, text: string, streaming: boolean, ts?: string}|undefined>} segments
+ *     段数组（v0.6.0 segment 事件按 index 覆盖写入；streaming=false 定格段由
+ *     viewMessages 合成临时气泡 seg:<genId>:<index>，终态升级 m_<行id>:<index>；
+ *     段模式中的流式增量由后端按同 index 覆盖 emit 段全量文本）
  * @property {any|null} statsLast 最后一条 stats 帧原始载荷（本轮生成累计 token 计数，终态随消息落地；无帧则 null）
  * @property {{message: string, fatal: boolean, code?: string}|null} lastNonFatalError
  * @property {boolean} failed 生成失败标记（model_not_multimodal 等）
@@ -440,34 +489,39 @@ export function createStore({ api, transport, t }) {
         }
         break;
       }
-      case "flush": {
-        // 分段落库边界（v0.5.0 条目7 契约）：当前流式占位定格为已完成消息并
-        // 改用真实历史行 id（与 done.message_id 同源），随后 text_delta 归入
-        // 新占位——live 视图按 flush 切气泡，与刷新后「N 段 = N 行历史」逐段
-        // 对齐。SSE 重订阅从 seq=0 全量重放会重复送达 flush——仿 media 的
-        // file_id 查重模式按 message_id 幂等处理（onStreamReset 清空后由重放
-        // 重建）；flush 非终态（sse 层 TERMINAL_TYPES 无需包含）
-        const messageId = String(data.message_id ?? "");
-        if (!messageId || stream.flushedIds.has(messageId)) break;
-        stream.flushedIds.add(messageId);
-        stream.flushed.push(normalizeMessage({
-          id: messageId,
-          role: "assistant",
-          ts: new Date().toISOString(),
-          text: stream.text,
-          reasoning: stream.reasoning ? { content: stream.reasoning } : null,
-          tools: stream.tools.map((tool) => ({ ...tool })),
-          attachments: (stream.attachments ?? []).map((item) => ({ ...item })),
-        }));
-        // 积累态清零：后续 text/reasoning/tool/media 归入新占位。stats 不清
-        //（last_agent_stats 贯穿整次生成，done.usage 仍来自最后一帧；分段落库
-        // 口径 agent_stats 绑定首个落库行，前端按会话累计聚合不双计）
-        stream.text = "";
-        stream.reasoning = "";
-        stream.tools = [];
-        stream.attachments = [];
-        stream.textActive = false;
-        stream.reasoningActive = false;
+      case "segment": {
+        // 段定界（v0.6.0 契约，取代 v0.5.0 flush 逐段落库）：非流式正文帧即
+        // 一段，后端一轮回复只落一条 bot 合并行（正文 = 段文本换行 join）。
+        // streaming=false：定格当前占位为段气泡（临时 id seg:<genId>:<index>，
+        // live 渲染由 viewMessages 合成）并清空占位正文——text_delta 已把段文
+        // 本累积进 stream.text，此处以后端权威显示文本 data.text 为准；
+        // streaming=true：只把 text 记入 stream.segments，占位不动——流式增量
+        // 已在上屏（流式会话中 outputPro 分段不生效，streaming 段帧来自宿主
+        // 流式期间工具/插件的独立 send）；宿主流式期间独立 send 的帧序下，后端
+        // 会把段模式中的流式增量开为新段并按 index 覆盖 emit segment（text=该
+        // 段已累积全量），前端按 index 覆盖写入即与其终态拆分/刷新后行级
+        // segments 精确衔接。
+        // SSE 重订阅从 seq=0 全量重放会重复送达 segment——按 index 覆盖写入本
+        // 身幂等（同 index 后到覆盖先到），onStreamReset 清空后由重放重建；
+        // segment 非终态（sse 层 TERMINAL_TYPES 无需包含）
+        const index = Number(data.index);
+        const text = String(data.text ?? "");
+        if (!Number.isInteger(index) || index < 0) break;
+        const streaming = data.streaming === true;
+        // 按段序号覆盖写入（index 连续由后端保证；空洞防御保留 undefined 位）
+        stream.segments[index] = { index, text, streaming, ts: new Date().toISOString() };
+        if (!streaming) {
+          // 非流式段帧：占位正文定格清零，后续 text_delta 归入新占位。
+          // reasoning/tools/attachments 保留（整轮属性，终态挂末段气泡——与
+          // 刷新后行级拆分渲染同构）；stats 不清（done.usage 仍来自最后一帧）
+          stream.text = "";
+          stream.textActive = false;
+          stream.reasoningActive = false;
+          // 段气泡即时上屏：viewMessages 的段定格气泡经 renderAll 合成（段帧
+          // 频率低，全量重建可接受；仅 emit("stream") 的 patchStreaming 只改
+          // 占位，段气泡要拖到终态才出现——v0.5.0 flush 同款缺陷，此处顺带修复）
+          emit("messages");
+        }
         emit("stream");
         break;
       }
@@ -514,20 +568,42 @@ export function createStore({ api, transport, t }) {
     const history = ensureHistory(stream.cid);
     // 替换本地占位：移除此前插入的流式占位（若有）
     history.messages = history.messages.filter((item) => item.id !== `stream:${genId}`);
-    // flush 定格分段（v0.5.0 条目7）：分段生成 = N-1 个 flush，各段已按真实
-    // 行 id 落库——终态时并入历史；刷新恢复场景与页1历史行 id 碰撞 → 原位替换
-    for (const segment of stream.flushed) mergeMessageById(history, segment);
-    // 终态消息幂等合并（v0.5.0 条目6）：done.message_id 与历史行 id 精确相等，
-    // 碰撞即原位替换——修复「回复生成时刷新，回复完毕后出现两个回复」（历史
-    // 分页与 SSE 全量重放两条通道各下发一次同一内容）。stopped/error 用
-    // localId 无碰撞，行为不变。空正文 done（done.message_id 为随机兜底、
-    // 无库行）不再 push 空气泡
-    const hasContent = Boolean(message.text)
-      || (Array.isArray(message.attachments) && message.attachments.length > 0)
-      || (Array.isArray(message.tools) && message.tools.length > 0)
-      || Boolean(message.reasoning);
-    if (terminalType !== "done" || hasContent) {
-      mergeMessageById(history, message);
+    const rowId = terminalType === "done" && terminalData?.message_id
+      ? String(terminalData.message_id)
+      : "";
+    const hasSegments = Array.isArray(stream.segments) && stream.segments.some(Boolean);
+    if (terminalType === "done" && hasSegments && rowId) {
+      // 段合并行终态（v0.6.0）：本轮 segments 非空 → 该行渲染为 N 个段气泡
+      //（幂等合并 id = m_<行id>:<index>，与刷新后按 segments 元数据重切精确
+      // 衔接），不追加整条合并气泡。base 已有整条行时移除（理论时序不可达
+      // ——合并行 end 才落库、终态先行；防御重放竞态），段气泡替代整条行。
+      history.messages = history.messages.filter((item) => item.id !== rowId);
+      for (const [index] of stream.segments.entries()) {
+        if (!stream.segments[index]) continue;
+        mergeMessageById(history, segmentTerminalMessage(message, index, rowId, stream.segments));
+      }
+    } else {
+      // 旧行为（stopped/error 照旧；done 无段/无行 id 的防御退路）：已定格段
+      // 先并入历史（临时 id seg:<genId>:<index>，刷新后页1整页替换自愈——
+      // v0.5.0 flush 段并入行为对齐），整条消息幂等合并（v0.5.0 条目6）：
+      // done.message_id 与历史行 id 精确相等，碰撞即原位替换。空正文 done
+      //（done.message_id 为随机兜底、无库行）不再 push 空气泡
+      for (const segment of stream.segments ?? []) {
+        if (!segment || segment.streaming) continue;
+        mergeMessageById(history, {
+          id: `seg:${genId}:${segment.index}`,
+          role: "assistant",
+          ts: segment.ts || message.ts,
+          text: String(segment.text ?? ""),
+        });
+      }
+      const hasContent = Boolean(message.text)
+        || (Array.isArray(message.attachments) && message.attachments.length > 0)
+        || (Array.isArray(message.tools) && message.tools.length > 0)
+        || Boolean(message.reasoning);
+      if (terminalType !== "done" || hasContent) {
+        mergeMessageById(history, message);
+      }
     }
     state.bannerGone = false;
     emit("messages");
@@ -550,9 +626,18 @@ export function createStore({ api, transport, t }) {
     streamsByGen.delete(genId);
     const history = ensureHistory(cid);
     history.messages = history.messages.filter((item) => item.id !== `stream:${genId}`);
-    // 已 flush 的分段已按真实行 id 落库（流丢失只影响末段）：并入历史保持
-    // 可见，幂等合并与刷新后的页1整页替换同构
-    for (const segment of stream.flushed ?? []) mergeMessageById(history, segment);
+    // 已定格段（非流式 segment 定格）并入历史保持可见（临时 id，刷新后页1整
+    // 页替换自愈；流丢失只影响未定格的末段）；流式段文本已随流式增量上屏，
+    // 无终态拆分依据，不重复并入
+    for (const segment of stream.segments ?? []) {
+      if (!segment || segment.streaming) continue;
+      mergeMessageById(history, {
+        id: `seg:${genId}:${segment.index}`,
+        role: "assistant",
+        ts: segment.ts || new Date().toISOString(),
+        text: String(segment.text ?? ""),
+      });
+    }
     emit("messages");
     return cid;
   }
@@ -623,10 +708,9 @@ export function createStore({ api, transport, t }) {
     stream.reasoning = "";
     stream.tools = [];
     stream.attachments = [];
-    // flush 定格分段同样由重放重建（重放事件流里 flush 会重新送达并再次
-    // 写入 flushed；不清空会被旧分段 + 重放分段双份占据）
-    stream.flushed = [];
-    stream.flushedIds = new Set();
+    // 段数组同样由重放重建（重放事件流里 segment 按 index 覆盖写入幂等；
+    // 不清空会被旧段 + 重放段双份占据）
+    stream.segments = [];
     stream.lastNonFatalError = null;
     stream.reasoningActive = false;
     stream.textActive = false;
@@ -820,8 +904,7 @@ export function createStore({ api, transport, t }) {
       textActive: false,
       tools: [],
       attachments: [],
-      flushed: [],
-      flushedIds: new Set(),
+      segments: [],
       statsLast: null,
       lastNonFatalError: null,
       failed: false,
@@ -1067,8 +1150,7 @@ export function createStore({ api, transport, t }) {
         textActive: false,
         tools: [],
         attachments: [],
-        flushed: [],
-        flushedIds: new Set(),
+        segments: [],
         statsLast: null,
         lastNonFatalError: null,
         failed: false,
@@ -1240,14 +1322,20 @@ export function createStore({ api, transport, t }) {
     }
     // 流式占位：动态合成（消息列表里的占位仅保证顺序位置）
     const placeholderIndex = base.findIndex((item) => item.id === `stream:${genId}`);
-    // flush 定格分段（v0.5.0 条目7）：live 视图按 flush 切气泡，与刷新后
-    // 「N 段 = N 行历史」逐段对齐。页1历史已含同 id 行时（刷新恢复的重放
-    // 窗口）跳过该分段的 live 渲染——base 行在场，避免同段双份；终态按 id
-    // 幂等合并自愈
-    const baseIds = new Set(base.map((item) => item.id));
-    const flushedViews = stream.flushed
-      .filter((segment) => !baseIds.has(segment.id))
-      .map((segment) => ({ ...segment }));
+    // 段定格气泡（v0.6.0）：stream.segments 中 streaming=false 的非流式段合成
+    // 临时气泡（id seg:<genId>:<index>，与刷新后按 segments 元数据重切的
+    // m_<行id>:<index> 在终态升级时精确衔接）；流式段（streaming=true）不合成
+    // ——流式增量已在占位上屏，段文本仅记录供终态拆分。v0.6.0 一轮一行、
+    // 合并行 end 才落库，段帧期间 base 无该轮行，无 v0.5.0 flush 的 baseIds
+    // 碰撞窗口（原刷新恢复过滤不再需要）
+    const segmentViews = (stream.segments ?? [])
+      .filter((segment) => segment && segment.streaming === false)
+      .map((segment) => normalizeMessage({
+        id: `seg:${genId}:${segment.index}`,
+        role: "assistant",
+        ts: segment.ts || "",
+        text: String(segment.text ?? ""),
+      }));
     const streamView = {
       id: `stream:${genId}`,
       role: "assistant",
@@ -1266,12 +1354,12 @@ export function createStore({ api, transport, t }) {
     if (placeholderIndex >= 0) {
       const copy = base.map((item) => ({ ...item }));
       copy[placeholderIndex] = streamView;
-      // flushed 定格分段先于合并队列（评审修正）：分段是本轮生成已产出的
-      // bot 内容，队列气泡保持紧邻流式占位（T1 合并语义：下一轮发送时队列
+      // 段定格气泡先于合并队列（沿用 v0.5.0 评审修正）：分段是本轮生成已产出
+      // 的 bot 内容，队列气泡保持紧邻流式占位（T1 合并语义：下一轮发送时队列
       // 在占位之前合并发出），否则排队用户消息会显示在早于它的 bot 分段之前
-      return [...copy.slice(0, placeholderIndex), ...flushedViews, ...queued, ...copy.slice(placeholderIndex)];
+      return [...copy.slice(0, placeholderIndex), ...segmentViews, ...queued, ...copy.slice(placeholderIndex)];
     }
-    return [...base.map((item) => ({ ...item })), ...flushedViews, ...queued, streamView];
+    return [...base.map((item) => ({ ...item })), ...segmentViews, ...queued, streamView];
   }
 
   /* ── i18n 便捷（带 {var} 格式化） ───────────────────── */
