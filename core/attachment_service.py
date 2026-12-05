@@ -166,7 +166,7 @@ def host_attachments_dir() -> Path:
         HostStorageUnavailableError: 宿主路径 API 不可用（桩环境）。
     """
     try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+        from astrbot.api.util import get_astrbot_data_path
     except Exception as exc:  # noqa: BLE001 —— 桩环境/宿主缺失
         raise HostStorageUnavailableError(f"宿主数据路径不可用: {exc}") from exc
     path = Path(get_astrbot_data_path()) / HOST_ATTACHMENTS_DIR_NAME

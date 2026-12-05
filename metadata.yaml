@@ -8,4 +8,12 @@ desc: 在 AstrBot WebUI 中提供类 SillyTavern（酒馆）风格的对话视�
 version: v0.5.3
 author: AiE1487
 repo: https://github.com/AiE1487/astrbot_plugin_webUI
+category: ai_context
+tags:
+  - webui
+  - chat
+  - sillytavern
+  - 酒馆
+links:
+  issues: https://github.com/AiE1487/astrbot_plugin_webUI/issues
 astrbot_version: ">=4.30,<5"

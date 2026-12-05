@@ -77,7 +77,7 @@ class WebUIPlugin(Star):
 
         uistore 富历史 / M3 附件都落在这里；目录不存在时创建。
         """
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+        from astrbot.api.util import get_astrbot_data_path
 
         path = Path(get_astrbot_data_path()) / "plugin_data" / (
             getattr(self, "name", "") or PLUGIN_NAME
