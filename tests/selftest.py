@@ -16,7 +16,7 @@
     usage+stats / 媒体 parts→attachments 索引反查）、分页语义（page 1 最新、页内旧->新、
     has_more 配 count）、legacy 归档响应附 legacy:true、级联/legacy 删除分支；
   - D：生成内核「注入-排水」——注入三步形状（平台历史剥 path / back_queue /
-    会话队列 tuple / flags（enable_streaming 回读宿主配置）/ checkpoint 同源）、
+    会话队列 tuple / flags（enable_streaming 回读宿主配置）/ turn_id 同源）、
     翻译表逐型（text_delta / reasoning_delta / tool_call{start} /
     tool_result{result|error 互斥 + elapsed_ms} / agent_stats→stats 事件 +
     done.usage / 媒体帧→media 事件上屏 / end→bot 落库→done{message_id,usage}）、
@@ -46,8 +46,11 @@
     send→注入→排水→done 端到端、附件端点与级联删除链路；
   - F 组空态骨架保留；
   - R：宿主实源锚点（条件核对）——.astrbot-src 为 gitignored 的本地 vendored
-    宿主源（4.29.4），存在时逐条 grep 条目4/7 承重假设的实源锚点（防 vendored
-    源漂移后桩面假设失真），缺席仅跳过不判败。
+    宿主源（4.30.3），存在时逐条 grep 条目4/7 承重假设的实源锚点（防 vendored
+    源漂移后桩面假设失真），缺席仅跳过不判败；
+  - I：i18n config 契约——双语言 config 段覆盖 schema 全键且逐条含
+    description+hint（宿主 Dashboard configText 只查当前 locale 不回退，
+    缺键或缺子键即回退 _conf_schema.json 原文）。
 
 用法（工作区任意目录均可）::
 
@@ -65,6 +68,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import uuid
@@ -305,7 +309,7 @@ class FakeHistoryManager:
         self.inserts: list[dict] = []
         self.deleted_offsets: list[dict] = []
 
-    async def insert(self, platform_id, user_id, content, sender_id=None, sender_name=None, llm_checkpoint_id=None, max_messages=None):
+    async def insert(self, platform_id, user_id, content, sender_id=None, sender_name=None, turn_id=None, max_messages=None):
         self._seq += 1
         row = SimpleNamespace(
             id=self._seq,
@@ -314,11 +318,11 @@ class FakeHistoryManager:
             content=content,
             sender_id=sender_id,
             sender_name=sender_name,
-            llm_checkpoint_id=llm_checkpoint_id,
+            turn_id=turn_id,
             created_at=datetime.now(timezone.utc),
         )
         self.rows.append(row)
-        self.inserts.append({"content": content, "sender_id": sender_id, "checkpoint": llm_checkpoint_id})
+        self.inserts.append({"content": content, "sender_id": sender_id, "turn_id": turn_id})
         return row
 
     async def get(self, platform_id, user_id, page=1, page_size=200):
@@ -728,7 +732,7 @@ async def _test_conversation_service() -> None:
     db = context.db
 
     info = await conversation_service.create_conversation(context, "p1", None)
-    check("C7 新建返回 uuid4hex cid", len(info["cid"]) == 32 and all(ch in "0123456789abcdef" for ch in info["cid"]))
+    check("C7 新建返回 4 位小写 hex cid", re.fullmatch(r"[0-9a-f]{4}", info["cid"]) is not None, info["cid"])
     check("C8 缺省标题 新会话", info["title"] == "新会话" and cm.session_conversations[umo_of(info["cid"])].endswith(info["conversation_id"]))
     check("C9 platform_session 落库（creator=插件名/platform=webchat）", info["cid"] in db.platform_sessions and db.platform_sessions[info["cid"]].creator == "astrbot_plugin_webui" and db.platform_sessions[info["cid"]].platform_id == "webchat")
     check("C10 persona 绑定", cm.convs[info["conversation_id"]].persona_id == "p1")
@@ -763,7 +767,7 @@ async def _test_conversation_service() -> None:
             {"type": "plain", "text": "看看图"},
             {"type": "image", "attachment_id": "att_000001", "filename": "a.png"},
         ]},
-        sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", llm_checkpoint_id="cp1",
+        sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", turn_id="cp1",
     )
     # 先造索引（附件反查依赖）
     disk = sandbox / "fake-att.png"
@@ -788,7 +792,7 @@ async def _test_conversation_service() -> None:
             "reasoning": "想了想",
             "agent_stats": {"token_usage": {"input_other": 3, "input_cached": 2, "output": 5}},
         },
-        sender_id="bot", sender_name="bot", llm_checkpoint_id="cp1",
+        sender_id="bot", sender_name="bot", turn_id="cp1",
     )
     result = await conversation_service.page_history(context, sandbox, cid1, 1, 30)
     check("C18 平台历史分页契约键", set(result.keys()) == {"cid", "page", "size", "total", "has_more", "messages"}, str(result.keys()))
@@ -806,7 +810,7 @@ async def _test_conversation_service() -> None:
         await hm.insert(
             platform_id="webchat", user_id=cid1,
             content={"type": "user", "message": [{"type": "plain", "text": f"u{i + 3}"}]},
-            sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", llm_checkpoint_id="cp1",
+            sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", turn_id="cp1",
         )
     p1 = await conversation_service.page_history(context, sandbox, cid1, 1, 2)
     check("C-P1 page=1 最新两条（页内旧->新）", [m["text"] for m in p1["messages"]] == ["u4", "u5"], str([m["text"] for m in p1["messages"]]))
@@ -839,6 +843,116 @@ async def _test_conversation_service() -> None:
     await conversation_service.delete_conversation(context, legacy_cid, sandbox)
     check("C29 legacy 删归档文件", not (sandbox / "ui_history" / f"{legacy_cid}.json").exists())
     check("C30 legacy 不触宿主", len(cm.deleted_by_user) == host_deletes_before and legacy_cid not in db.deleted_sessions)
+
+    # 新建 cid 形状与碰撞纪律（cid = 固定 4 位小写 hex，空间 65536）：碰撞重试 /
+    # 耗尽异常（路由映射见 E12b）/ 查询降级接受候选 / 并发窗口封死 / 存量 32 位
+    # cid 与 legacy 归档兼容。_RESERVED_CIDS 为模块级进程内登记，先清空隔离固
+    # 定候选，不受早前随机测试登记影响。
+    conversation_service._RESERVED_CIDS.clear()
+
+    # 碰撞重试：宿主 platform_session 占用 -> 换候选重建
+    occupied = await db.create_platform_session(
+        creator="astrbot_plugin_webui", platform_id="webchat", session_id="00ff", is_group=0
+    )
+    orig_seed = conversation_service.new_cid_seed
+    candidates = iter(["00ff", "0abc"])
+    conversation_service.new_cid_seed = lambda: next(candidates)
+    try:
+        retry1 = await conversation_service.create_conversation(context, None, None, data_dir=sandbox)
+    finally:
+        conversation_service.new_cid_seed = orig_seed
+    check("C31 碰撞重试换候选（platform_session 占用）", retry1["cid"] == "0abc" and re.fullmatch(r"[0-9a-f]{4}", retry1["cid"]) is not None, str(retry1))
+    check("C31b 被占会话未被覆盖", db.platform_sessions["00ff"] is occupied and db.platform_sessions["0abc"].creator == "astrbot_plugin_webui")
+
+    # 碰撞重试：legacy 归档占用 -> 换候选重建（归档文件不动）
+    _write_archive(sandbox, "1ab2", [{"id": "m_x", "role": "user", "text": "归档占用"}])
+    candidates = iter(["1ab2", "2ab2"])
+    conversation_service.new_cid_seed = lambda: next(candidates)
+    try:
+        retry2 = await conversation_service.create_conversation(context, None, None, data_dir=sandbox)
+    finally:
+        conversation_service.new_cid_seed = orig_seed
+    check("C32 碰撞重试换候选（legacy 归档占用）", retry2["cid"] == "2ab2" and (sandbox / "ui_history" / "1ab2.json").exists())
+
+    # 连续碰撞耗尽 -> CidGenerationError（语义明确；不落库、登记不泄漏）
+    dead_session = await db.create_platform_session(
+        creator="astrbot_plugin_webui", platform_id="webchat", session_id="dead", is_group=0
+    )
+    conversation_service.new_cid_seed = lambda: "dead"
+    try:
+        await conversation_service.create_conversation(context, None, None, data_dir=sandbox)
+        check("C33 碰撞耗尽抛 CidGenerationError", False)
+    except conversation_service.CidGenerationError as exc:
+        check("C33 碰撞耗尽抛 CidGenerationError", "占用" in str(exc) and "耗尽" in str(exc), str(exc))
+    finally:
+        conversation_service.new_cid_seed = orig_seed
+    check("C33b 耗尽路径不落库不泄漏登记", db.platform_sessions["dead"] is dead_session and "dead" not in conversation_service._RESERVED_CIDS)
+
+    # 占用查询降级（桩/宿主异常）-> 保持旧行为接受候选，不炸新建
+    orig_get_session = pipeline_bridge.get_platform_session
+
+    async def _session_boom(_context, _cid):
+        raise RuntimeError("占用查询桩降级")
+
+    pipeline_bridge.get_platform_session = _session_boom
+    conversation_service.new_cid_seed = lambda: "feed"
+    try:
+        degraded = await conversation_service.create_conversation(context, None, None, data_dir=sandbox)
+    finally:
+        pipeline_bridge.get_platform_session = orig_get_session
+        conversation_service.new_cid_seed = orig_seed
+    check("C34 查询降级接受候选不炸新建", degraded["cid"] == "feed" and degraded["cid"] in db.platform_sessions)
+
+    # 同进程并发两新建请求不同 cid（候选登记先于任何 await，封死检查-创建窗口；
+    # 候选消耗顺序确定：协程 1 拿 "beef"，协程 2 撞登记后重试拿 "face"）
+    candidates = iter(["beef", "beef", "face"])
+    conversation_service.new_cid_seed = lambda: next(candidates)
+    try:
+        c1, c2 = await asyncio.gather(
+            conversation_service.create_conversation(context, None, None, data_dir=sandbox),
+            conversation_service.create_conversation(context, None, None, data_dir=sandbox),
+        )
+    finally:
+        conversation_service.new_cid_seed = orig_seed
+    check("C35 并发新建候选不同（窗口封死）", {c1["cid"], c2["cid"]} == {"beef", "face"} and c1["cid"] != c2["cid"], f"{c1['cid']}/{c2['cid']}")
+
+    # 存量兼容：32 位 uuid4hex cid（v0.5.x 及以前新建）在打开/改题/历史/列表/
+    # 发送/删除各环节照常可用（不做迁移改名）
+    old_cid = uuid.uuid4().hex
+    await db.create_platform_session(creator="astrbot_plugin_webui", platform_id="webchat", session_id=old_cid, is_group=0)
+    cm.seed(old_cid, persona_id="p1")
+    cm.session_conversations[umo_of(old_cid)] = old_cid  # 桩 new_conversation 的自动设当前语义
+    await hm.insert(
+        platform_id="webchat", user_id=old_cid,
+        content={"type": "user", "message": [{"type": "plain", "text": "存量消息"}]},
+        sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", turn_id="cp_old",
+    )
+    old_conv = await conversation_service.get_conversation(context, old_cid)
+    check("C36 存量 32 位 cid 打开", old_conv is not None and old_conv.persona_id == "p1")
+    await conversation_service.rename_conversation(context, old_cid, "存量改名")
+    old_conv = await conversation_service.get_conversation(context, old_cid)
+    check("C36b 存量改题", old_conv is not None and old_conv.title == "存量改名")
+    old_hist = await conversation_service.page_history(context, sandbox, old_cid, 1, 30)
+    check("C36c 存量历史（宿主分支非 legacy）", old_hist["total"] == 1 and old_hist["messages"][0]["text"] == "存量消息" and old_hist.get("legacy") is None)
+    check("C36d 存量出现在列表", old_cid in [i["cid"] for i in await conversation_service.list_conversations(context, sandbox)])
+    chat_service._GENERATIONS.clear()
+    gen_old = await chat_service.start_generation(plugin, old_cid, "存量发送")
+    check("C36e 存量 32 位 cid 可发送（single-flight 登记）", chat_service.active_generation_id(old_cid) == gen_old)
+    await wait_for(lambda: gen_old in _stub_queue_mgr().back_queues)
+    await feed_frames(gen_old, [{"type": "end", "data": "", "streaming": False, "message_id": gen_old}])
+    await asyncio.wait_for(chat_service._GENERATIONS[gen_old]["task"], timeout=5)
+    chat_service._GENERATIONS.clear()
+    host_deletes_old = len(cm.deleted_by_user)
+    await conversation_service.delete_conversation(context, old_cid, sandbox)
+    check("C36f 存量级联删除", old_cid in db.deleted_sessions and umo_of(old_cid) in cm.deleted_by_user and len(cm.deleted_by_user) == host_deletes_old + 1)
+
+    # legacy 归档路径（v0.1.x 只读）列表项与历史读取照常（历史/删除分支已在 C24/C29）
+    legacy2 = uuid.uuid4().hex
+    _write_archive(sandbox, legacy2, [{"id": "m_l2", "role": "user", "text": "归档消息"}])
+    legacy_item = next(i for i in await conversation_service.list_conversations(context, sandbox) if i["cid"] == legacy2)
+    check("C37 legacy 归档列表项照常", legacy_item["legacy"] is True and legacy_item["busy"] is False and legacy_item["title"] == "归档消息")
+    legacy_hist = await conversation_service.page_history(context, sandbox, legacy2, 1, 30)
+    check("C37b legacy 归档历史照常", legacy_hist.get("legacy") is True and legacy_hist["messages"][0]["text"] == "归档消息")
 
 
 def umo_of(cid: str) -> str:
@@ -902,7 +1016,7 @@ async def _test_chat_happy_path() -> None:
     creator, qcid, payload = item
     check("D1-7 队列 tuple (creator, cid, payload)", creator == "astrbot_plugin_webui" and qcid == cid)
     check("D1-8 payload message_id=gen_id + 流式 flags", payload["message_id"] == gen_id and payload["flags"] == {"enable_streaming": True, "enable_reasoning": True})
-    check("D1-9 checkpoint 注入/落库同源", payload["llm_checkpoint_id"] == hm.inserts[0]["checkpoint"])
+    check("D1-9 turn_id 注入/落库同源", payload["turn_id"] == hm.inserts[0]["turn_id"])
 
     await feed_frames(gen_id, _std_frames(gen_id))
     entry = chat_service._GENERATIONS[gen_id]
@@ -941,7 +1055,7 @@ async def _test_chat_happy_path() -> None:
     check("D1-20 bot 正文分缓冲累积", [p["text"] for p in plain_parts] == ["今天", "晴"], str(plain_parts))
     tool_part = [p for p in content["message"] if p["type"] == "tool_call"][0]["tool_calls"][0]
     check("D1-21 bot 工具段回填", tool_part["id"] == "c1" and tool_part["result"] == "晴 26℃", str(tool_part))
-    check("D1-22 bot sender=bot + checkpoint 同源", bot_rows[0].sender_id == "bot" and hm.inserts[1]["checkpoint"] == payload["llm_checkpoint_id"])
+    check("D1-22 bot sender=bot + turn_id 同源", bot_rows[0].sender_id == "bot" and hm.inserts[1]["turn_id"] == payload["turn_id"])
     # 队列纪律 + 任务收尾
     check("D1-23 正常路径队列已清理", gen_id not in mgr.back_queues and gen_id not in mgr._request_conversation)
     check("D1-24 任务正常收尾（非取消）", entry["task"].done() and not entry["task"].cancelled())
@@ -1197,7 +1311,7 @@ async def _test_streaming_flags() -> None:
     )
     payload1 = await asyncio.wait_for(mgr.queues[cid].get(), timeout=2)
     check("D10-1 关流式 flags.enable_streaming=False", payload1[2]["flags"] == {"enable_streaming": False, "enable_reasoning": True}, str(payload1[2]["flags"]))
-    check("D10-2 注入返回 back_queue/checkpoint", inj["back_queue"] is mgr.back_queues[gen1] and isinstance(inj["llm_checkpoint_id"], str) and inj["llm_checkpoint_id"] == payload1[2]["llm_checkpoint_id"])
+    check("D10-2 注入返回 back_queue/turn_id", inj["back_queue"] is mgr.back_queues[gen1] and isinstance(inj["turn_id"], str) and inj["turn_id"] == payload1[2]["turn_id"])
 
     # streaming_response=True / 键缺失 / 桩无 get_config：True
     plugin.context.get_config = lambda: {"provider_settings": {"streaming_response": True}}
@@ -2049,7 +2163,7 @@ def test_routes() -> None:
         stub_request.set_json({"persona_id": "p1"})
         resp = await call("/astrbot_plugin_webui/conversations", "POST")
         cid = resp["data"]["cid"]
-        check("E9 create -> {cid}", resp["status"] == 200 and len(cid) == 32)
+        check("E9 create -> {cid}", resp["status"] == 200 and re.fullmatch(r"[0-9a-f]{4}", cid) is not None, cid)
         stub_request.set_json({"persona_id": "不存在"})
         resp = await call("/astrbot_plugin_webui/conversations", "POST")
         check("E10 非法 persona 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request" and resp["data"]["code"] == 400)
@@ -2057,6 +2171,30 @@ def test_routes() -> None:
         stub_request.set_json(None)
         resp = await call("/astrbot_plugin_webui/conversations", "POST")
         check("E12 非 JSON body 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request")
+
+        # cid 空间耗尽 -> 契约错误包（_endpoint 显式映射 CidGenerationError，
+        # 不走兜底 500：无堆栈、slug 语义化）
+        await plugin.context.db.create_platform_session(
+            creator="astrbot_plugin_webui", platform_id="webchat", session_id="deaf", is_group=0
+        )
+        occupied_session = plugin.context.db.platform_sessions["deaf"]
+        conversation_service._RESERVED_CIDS.discard("deaf")  # 隔离随机测试可能撞上的登记
+        orig_seed = conversation_service.new_cid_seed
+        conversation_service.new_cid_seed = lambda: "deaf"
+        try:
+            stub_request.set_json({"persona_id": None})
+            resp = await call("/astrbot_plugin_webui/conversations", "POST")
+        finally:
+            conversation_service.new_cid_seed = orig_seed
+        check(
+            "E12b cid 耗尽映射契约错误包",
+            resp["status"] == 500 and set(resp["data"].keys()) == {"code", "error", "message"}
+            and resp["data"]["code"] == 500 and resp["data"]["error"] == "cid_exhausted"
+            and "耗尽" in resp["data"]["message"],
+            str(resp["data"]),
+        )
+        check("E12c 耗尽路径不落库", plugin.context.db.platform_sessions["deaf"] is occupied_session)
+        plugin.context.db.platform_sessions.pop("deaf")
 
         # conversations: list + busy + gen_id
         stub_request.set_json(None)
@@ -2322,7 +2460,7 @@ async def _test_routes_attachments() -> None:
 
 # ---------------------------------------------------------------------------
 # R. 宿主实源锚点（条件核对）：.astrbot-src 为 gitignored 的本地 vendored 宿主
-# 源（4.29.4），存在时核对条目4/7 的承重假设（三路投递/仅被动兜底落库/complete
+# 源（4.30.3），存在时核对条目4/7 的承重假设（三路投递/仅被动兜底落库/complete
 # 帧消息边界/ws_sub_ 前缀/back_queues 字段/end 唯一性）；缺席（未随 checkout）
 # 仅跳过不判败——桩面 W/D 组已覆盖行为等价，锚点只防 vendored 源漂移。
 # ---------------------------------------------------------------------------
@@ -2335,8 +2473,8 @@ def test_host_source_anchors() -> None:
         print("  SKIP  无 vendored 宿主源码（.astrbot-src 未随 checkout，gitignored）——锚点核对不适用")
         return
     version_file = host_root / "__init__.py"
-    version_ok = version_file.is_file() and "__version__ = \"4.29." in version_file.read_text(encoding="utf-8", errors="ignore")
-    check("R0 vendored 宿主版本 4.29.x（假设适用版本）", version_ok, str(version_file))
+    version_ok = version_file.is_file() and "__version__ = \"4.30." in version_file.read_text(encoding="utf-8", errors="ignore")
+    check("R0 vendored 宿主版本 4.30.x（假设适用版本）", version_ok, str(version_file))
     anchors = [
         ("适配器 ws_sub_ 流/被动分流", "core/platform/sources/webchat/webchat_adapter.py", 'startswith("ws_sub_")'),
         ("适配器 list_back_request_ids 按 cid 寻址", "core/platform/sources/webchat/webchat_adapter.py", "list_back_request_ids"),
@@ -2349,8 +2487,8 @@ def test_host_source_anchors() -> None:
         ("live_chat ws_sub_ 被动订阅范式", "dashboard/services/live_chat_service.py", 'ws_sub_{uuid'),
         ("live_chat finally remove_back_queue", "dashboard/services/live_chat_service.py", "remove_back_queue"),
         ("scheduler 收尾 event.send(None)（end 唯一性）", "core/pipeline/scheduler.py", "await event.send(None)"),
-        ("run_util agent_stats 帧直接投递", "core/astr_agent_run_util.py", 'resp.type == "agent_stats"'),
-        ("run_util 非流式 reasoning 跳过", "core/astr_agent_run_util.py", 'chain.type == "reasoning"'),
+        ("run_util agent_stats 帧直接投递", "core/astr_agent_runtime/runner.py", 'resp.type == "agent_stats"'),
+        ("run_util 非流式 reasoning 跳过", "core/astr_agent_runtime/runner.py", 'chain.type == "reasoning" and not show_reasoning'),
     ]
     for desc, rel, needle in anchors:
         path = host_root / rel
@@ -2386,6 +2524,31 @@ def test_stub_surfaces() -> None:
             check(desc, False, f"抛出了 {type(exc).__name__}: {exc}")
         else:
             check(desc, False, "未抛出 NotImplementedError（骨架契约被提前实现？）")
+
+
+# ---------------------------------------------------------------------------
+# I. i18n config 契约（宿主 configText 只查当前 locale，缺键回退 schema 原文）
+# ---------------------------------------------------------------------------
+
+def check_i18n_contract() -> None:
+    """i18n 双语言 config 段覆盖 _conf_schema.json 全键且逐条含 description+hint。"""
+    print("== I. i18n config 契约（覆盖 schema 全键，双语言 description+hint 齐备） ==")
+    schema_keys = set(_schema_defaults())
+    for locale in ("zh-CN", "en-US"):
+        path = PLUGIN_ROOT / ".astrbot-plugin" / "i18n" / f"{locale}.json"
+        config = json.loads(path.read_text(encoding="utf-8-sig")).get("config", {})
+        check(
+            f"I-1 {locale} config 段覆盖 schema 全键",
+            set(config) == schema_keys,
+            f"missing={sorted(schema_keys - set(config))} extra={sorted(set(config) - schema_keys)}",
+        )
+        broken = sorted(
+            f"{key}.{attr}"
+            for key, item in config.items()
+            for attr in ("description", "hint")
+            if not isinstance(item.get(attr), str) or not item[attr].strip()
+        )
+        check(f"I-2 {locale} config 条目均含非空 description+hint", not broken, ", ".join(broken))
 
 
 def check_docstrings() -> None:
@@ -2438,6 +2601,7 @@ def main() -> int:
     asyncio.run(_test_routes_attachments())
     test_stub_surfaces()
     test_host_source_anchors()
+    check_i18n_contract()
     check_docstrings()
 
     total = PASSED + len(FAILURES)

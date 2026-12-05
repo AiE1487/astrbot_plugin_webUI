@@ -1,8 +1,10 @@
 """会话服务：会话 CRUD 映射宿主、cid/conv_id 双主键解析与历史读取（v0.2）。
 
 契约（开发计划 §0.2/§0.3）：
-- 会话标识映射：插件 ``cid``（uuid4hex，前端/sessionStorage 兼容）= 宿主
-  ``platform_sessions.session_id``；宿主 conversation 主键 ``conv_id``
+- 会话标识映射：插件 ``cid``（新建 = 固定 4 位小写 hex ``[0-9a-f]{4}``，加密
+  安全随机 + 占用检查；存量 32 位 uuid4hex 照常可用不迁移，前端把 cid 当
+  不透明字符串）= 宿主 ``platform_sessions.session_id``；宿主 conversation
+  主键 ``conv_id``
   （``new_conversation`` 返回的宿主 uuid）是**另一个 id**——conversation 侧
   操作（get/rename/persona）一律用
   ``conv_id = conversation_manager.get_curr_conversation_id(umo)`` 解析，
@@ -23,9 +25,10 @@
 - v1.0 的 LLM 权威历史双写（append_history_pair/build_contexts）随旧直调
   路径一并废止。
 
-宿主 API 实证（v4.29.4）：全部经 core/pipeline_bridge.py（宿主对接唯一层）。
+宿主 API 实证（v4.29.4 初证、v4.30.3 复核）：全部经 core/pipeline_bridge.py（宿主对接唯一层）。
 """
 
+import secrets
 import uuid
 from datetime import datetime, timezone
 
@@ -42,14 +45,81 @@ parse_umo = pipeline_bridge.parse_umo
 DEFAULT_TITLE = "新会话"
 TITLE_MAX_LEN = 20
 
+# 新建会话 cid 形状：固定 4 位小写 hex（0-9a-f），空间 65536；存量 32 位
+# uuid4hex 会话照常可用（不迁移不改名）。空间小，碰撞检查必须做。
+CID_HEX_LENGTH = 4
+# 碰撞重试上限：连续这么多次候选全部被占用视为 id 空间耗尽（-> 契约错误包）
+CID_MAX_ATTEMPTS = 16
+
 
 class ConversationNotFoundError(Exception):
     """会话不存在（宿主无 platform_session 且无 uistore 归档）。"""
 
 
+class CidGenerationError(Exception):
+    """新建会话 id 连续碰撞耗尽（4 位 hex 空间被占满；routes -> 契约错误包）。"""
+
+
+# 本进程已知/在途 cid 登记：候选选出后**同步**（无 await）先登记再去查外部占用
+# 与创建——asyncio 单线程内同步段原子，封死「外部占用查询（await）与创建
+# （await）之间」的并发窗口（否则并发两个新建请求可能都查到空闲后同候选落库）；
+# 跨进程/存量占用由 _cid_occupied 外部查询兜住。创建成功后保留登记（查询降级
+# 场景下本进程不复用该 cid），创建失败归还随机池；条目仅 4 字符，量级可忽略。
+_RESERVED_CIDS: set[str] = set()
+
+
 def new_cid_seed() -> str:
-    """插件侧生成的 uuid4hex 种子（cid = platform_sessions.session_id）。"""
-    return uuid.uuid4().hex
+    """插件侧生成的 4 位小写 hex 候选（cid = platform_sessions.session_id）。
+
+    加密安全随机源（secrets）；仅产出候选，占用检查与重试在 _generate_free_cid。
+    """
+    return f"{secrets.randbelow(16 ** CID_HEX_LENGTH):0{CID_HEX_LENGTH}x}"
+
+
+async def _cid_occupied(context: Context, data_dir, cid: str) -> bool | None:
+    """候选 cid 是否已被占用（宿主 platform_session / legacy 归档任一存在即占用）。
+
+    Args:
+        context: 宿主上下文。
+        data_dir: 插件数据目录（None 时跳过 legacy 归档检查）。
+        cid: 候选会话 id。
+
+    Returns:
+        True=占用（重试）；False=空闲；None=占用查询不可用（桩/宿主降级——
+        调用方保持旧行为接受候选，不炸新建）。
+    """
+    try:
+        session = await pipeline_bridge.get_platform_session(context, cid)
+    except Exception as exc:  # noqa: BLE001 —— 桩/宿主缺失防御
+        logger.warning(f"[webui] cid 占用查询失败（降级接受候选）cid={cid}: {exc}")
+        return None
+    if session is not None:
+        return True
+    if data_dir is not None and uistore.conversation_file(data_dir, cid).exists():
+        return True
+    return False
+
+
+async def _generate_free_cid(context: Context, data_dir=None) -> str:
+    """生成未被占用的会话 id（最多 ``CID_MAX_ATTEMPTS`` 次，全碰撞抛 CidGenerationError）。
+
+    并发纪律：候选一经选出先同步登记进 ``_RESERVED_CIDS`` 再做外部占用查询与
+    创建（见该集合注释）；外部查询不可用（降级 None）时接受候选——保持旧行为
+    不炸新建。会话删除后 cid 不回收复用（登记保留，随机池仅少一个候选）。
+    """
+    for _ in range(CID_MAX_ATTEMPTS):
+        cid = new_cid_seed()
+        if cid in _RESERVED_CIDS:
+            continue
+        _RESERVED_CIDS.add(cid)
+        if await _cid_occupied(context, data_dir, cid):
+            _RESERVED_CIDS.discard(cid)
+            continue
+        return cid
+    raise CidGenerationError(
+        f"连续 {CID_MAX_ATTEMPTS} 次生成的会话 id 均已被占用"
+        f"（{CID_HEX_LENGTH} 位 hex 会话 id 空间耗尽），请清理旧会话后重试"
+    )
 
 
 def _to_iso(value) -> str:
@@ -72,18 +142,31 @@ async def create_conversation(
     context: Context,
     persona_id: str | None,
     title: str | None = None,
+    data_dir=None,
 ) -> dict:
     """新建会话（platform_session + conversation 双建，new_conversation 自动设当前）。
 
-    persona_id 的存在性校验由 routes 层先做（非法 -> 400）。
+    persona_id 的存在性校验由 routes 层先做（非法 -> 400）；cid 由
+    ``_generate_free_cid`` 生成（4 位 hex，碰撞重试，空间耗尽 ->
+    CidGenerationError，routes 映射契约错误包）。
+
+    Args:
+        data_dir: 插件数据目录（None 时跳过 legacy 归档占用检查）。
 
     Returns:
         新会话信息 dict：``{cid, conversation_id, title, persona_id, updated_at}``；
-        cid 为插件侧 uuid4hex（= platform_session.session_id），conversation_id
-        为宿主 new_conversation 返回的 uuid（双主键）。
+        cid 为插件侧 4 位小写 hex（= platform_session.session_id），
+        conversation_id 为宿主 new_conversation 返回的 uuid（双主键）。
+
+    Raises:
+        CidGenerationError: 连续碰撞耗尽（4 位 hex 空间被占满）。
     """
-    cid = new_cid_seed()
-    await pipeline_bridge.create_platform_session(context, cid)
+    cid = await _generate_free_cid(context, data_dir)
+    try:
+        await pipeline_bridge.create_platform_session(context, cid)
+    except Exception:
+        _RESERVED_CIDS.discard(cid)
+        raise
     conv_id = ""
     try:
         conv_id = await pipeline_bridge.new_conversation(
@@ -93,6 +176,7 @@ async def create_conversation(
             persona_id=persona_id,
         )
     except Exception:
+        _RESERVED_CIDS.discard(cid)
         # conversation 建失败：回滚 platform_session，避免残留无 conversation 的空壳会话
         try:
             await pipeline_bridge.delete_platform_session(context, cid)

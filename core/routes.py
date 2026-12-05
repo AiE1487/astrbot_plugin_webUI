@@ -123,6 +123,10 @@ def _endpoint(func):
             return api_error(exc.status_code, exc.message, exc.slug)
         except conversation_service.ConversationNotFoundError as exc:
             return api_error(404, str(exc), "not_found")
+        except conversation_service.CidGenerationError as exc:
+            # 新建会话 id 空间耗尽（可预期资源终态，重试无效）：显式映射契约
+            # 错误包，不走兜底 500（无堆栈、message 指导用户清理旧会话）
+            return api_error(500, str(exc), "cid_exhausted")
         except Exception:  # noqa: BLE001 —— 兜底 500，不让异常裸抛给宿主
             logger.exception(f"[webui] {func.__name__} 处理异常")
             return api_error(500)
@@ -275,7 +279,11 @@ async def handle_list_conversations(plugin: Star):
 
 @_endpoint
 async def handle_create_conversation(plugin: Star):
-    """POST conversations —— body {persona_id, title?} -> {cid}；persona_id 非法 400。"""
+    """POST conversations —— body {persona_id, title?} -> {cid}；persona_id 非法 400。
+
+    cid 由 service 层生成 4 位 hex 并做占用检查；id 空间耗尽 ->
+    CidGenerationError -> 500 cid_exhausted（_endpoint 映射）。
+    """
     body = await _json_body()
     persona_id = body.get("persona_id")
     title = body.get("title")
@@ -286,7 +294,9 @@ async def handle_create_conversation(plugin: Star):
             raise chat_service.SendRejected(400, "invalid_request", f"人格不存在: {persona_id}")
     if title is not None and not isinstance(title, str):
         raise chat_service.SendRejected(400, "invalid_request", "title 必须为字符串")
-    info = await conversation_service.create_conversation(plugin.context, persona_id, title)
+    info = await conversation_service.create_conversation(
+        plugin.context, persona_id, title, data_dir=plugin.data_dir()
+    )
     return json_response({"cid": info["cid"]})
 
 

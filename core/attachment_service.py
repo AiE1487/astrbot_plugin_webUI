@@ -21,7 +21,7 @@
   prompt**（v0.2 起文本附件作为 file part 交宿主管道，「全文注入」降级为
   已知限制，README 注明）；
 - **bot 侧媒体帧**（宿主发出 image/file/record/video 时已自行落盘
-  ``data/attachments/`` 且宿主不注册 db，webchat_event.py:114-183 实源）：
+  ``data/attachments/`` 且宿主不注册 db，webchat_event.py:143-210 实源）：
   ``register_host_attachment`` 解析文件名 -> ``db.insert_attachment`` 注册 ->
   写插件索引 -> 返回消息 part + 契约 meta（与上传通道共用同一索引；索引
   kind 归一 image|file，image 帧生成缩略 preview）；
@@ -463,7 +463,7 @@ async def register_host_attachment(
     """注册宿主已落盘的 bot 媒体帧文件（bot 侧 image/file/record/video 帧）。
 
     宿主发媒体帧时已把文件写入 ``data/attachments/<stored_name>`` 且不注册 db
-    （webchat_event.py:114-183 实源）；本函数补 ``db.insert_attachment`` 注册 +
+    （webchat_event.py:143-210 实源）；本函数补 ``db.insert_attachment`` 注册 +
     插件索引（与上传通道共用同一索引），同时返回消息 part 与契约 meta：
     part ``{"type", "attachment_id", "filename"}``（历史落库形状与 v0.2 完全
     一致）；meta = ``public_meta`` 形状 ``{file_id, kind, name, size, mime,

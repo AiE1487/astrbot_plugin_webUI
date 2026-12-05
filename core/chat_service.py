@@ -270,7 +270,7 @@ async def _run_generation(
             cid,
             gen_id,
             injection["back_queue"],
-            injection["llm_checkpoint_id"],
+            injection["turn_id"],
             emit,
             data_dir=data_dir,
             cid_bind=cid,

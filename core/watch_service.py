@@ -1,21 +1,21 @@
 """主动消息被动通道：ws_sub_ watch 队列消费 + SSE 多路复用（v0.5.0 条目4）。
 
-契约（宿主 4.29.4 被动订阅范式，逐行镜像 dashboard/services/live_chat_service.py
+契约（宿主 4.30.3 被动订阅范式，逐行镜像 dashboard/services/live_chat_service.py
 的 forward_chat_subscription/ensure_chat_subscription 实源）：
 
 - request_id 前缀**必须**为 ``ws_sub_``（``pipeline_bridge.PASSIVE_WATCH_PREFIX``
-  = ``ws_sub_webui_``）：webchat_adapter.py:95-98 只把非 ws_sub_ 前缀视为流式
-  队列、:125-132 仅纯被动队列存在时才兜底 ``_save_proactive_message`` 落库——
+  = ``ws_sub_webui_``）：webchat_adapter.py:125-127 只把非 ws_sub_ 前缀视为流式
+  队列、:158-170 仅纯被动队列存在时才兜底 ``_save_proactive_message`` 落库——
   自造其它前缀会吞掉落库，刷新后历史消失（评审修正 D 硬性要求）；
 - 每 cid 一个消费 task：``queue.get()`` -> 帧翻译（plain 无 chain_type -> 正文
   累积；image/file/record/video -> 注册插件附件索引并累积 part；complete ->
-  消息边界，宿主每次独立 send 恰投一帧 complete，webchat_event.py:187-197
+  消息边界，宿主每次独立 send 恰投一帧 complete，webchat_event.py:224（流式）/ :341（非流式）
   实源）-> 每条主动消息 emit 一个 ``watch_message`` 事件（载荷带 cid 多路复用
   到一条 SSE，消息对象含本地 id ``w_<hex>``——宿主落库行 id 插件不可知，前端
   依赖页 1 整页替换自愈去重）；
 - **不进 single-flight 任务表**（chat_service._GENERATIONS 只登记生成任务），
   watch 不占用生成位、不伪造生成统计；适配器在存在非 ws_sub_ 流队列时只投
-  流队列（webchat_adapter.py:95-98/:113-120），生成排水与 watch 天然互不干扰；
+  流队列（webchat_adapter.py:125-127/:145-156），生成排水与 watch 天然互不干扰；
 - 断开路径以**服务端生成器关闭**为准（评审修正 D）：SSE 端点 finally ->
   ``WatchStream.stop()`` -> cancel 全部消费 task -> ``remove_back_queue``（每个
   watch 自己的 request_id，绝不触碰 gen_id 队列）；消费循环另有存活自检——
@@ -174,9 +174,9 @@ async def consume_watch_queue(
         data_dir: 插件数据目录（None 跳过媒体帧索引注册）。
 
     消息边界 = complete 帧（宿主每次独立 ``_send`` 恰投一帧，
-    webchat_event.py:187-197 实源）；边界间全部 plain 帧正文 + 媒体 part 聚合为
+    webchat_event.py:224（流式）/ :341（非流式） 实源）；边界间全部 plain 帧正文 + 媒体 part 聚合为
     一条独立 assistant 消息。``finally`` **必须** ``remove_back_queue(request_id)``
-    （镜像 live_chat_service.py:397-401 纪律；stop() 已按表清理，此处覆盖
+    （镜像 live_chat_service.py:402-406 纪律；stop() 已按表清理，此处覆盖
     spawn 后立刻取消的窗口）。
     """
     accumulator = pipeline_bridge.BotMessageAccumulator()

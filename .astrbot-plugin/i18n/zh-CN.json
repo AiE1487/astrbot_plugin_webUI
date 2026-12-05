@@ -6,28 +6,40 @@
   },
   "config": {
     "standalone_enabled": {
-      "description": "启用独立端口页"
+      "description": "启用独立端口页",
+      "hint": "开启后插件额外监听一个 HTTP 端口（默认 http://127.0.0.1:6186/），提供与 Dashboard 内嵌视图相同界面的独立访问入口；关闭时仅能从 WebUI 的插件视图进入（启动日志会注明当前入口状态）。修改后需重载插件生效。"
     },
     "standalone_port": {
-      "description": "独立端口（默认 6186）"
+      "description": "独立端口（默认 6186）",
+      "hint": "独立端口页监听的端口号；若与已安装的其他端口类插件冲突可修改。修改后需重载插件生效。"
     },
     "standalone_password": {
-      "description": "独立端口访问密码（留空则仅允许 127.0.0.1）"
+      "description": "独立端口访问密码（留空则仅允许 127.0.0.1）",
+      "hint": "留空时独立端口仅允许 127.0.0.1 本机访问；设置后需凭密码登录。配置文件中仍为明文，请勿外传。"
     },
     "max_concurrent_generations": {
-      "description": "全局并发生成上限"
+      "description": "全局并发生成上限",
+      "hint": "同一时刻整个插件允许进行的最大流式生成数；同一会话同时只允许一个生成任务，超出上限的新发送请求会被拒绝并提示。"
     },
     "upload_image_max_mb": {
-      "description": "单张图片上传上限（MB）"
+      "description": "单张图片上传上限（MB）",
+      "hint": "单张图片上传的最大体积；宿主侧另有 64MB 硬上限，前端发送前会压缩到长边不超过 2048。"
     },
     "upload_text_max_kb": {
-      "description": "文本附件注入上限（KB）"
+      "description": "文本附件注入上限（KB）",
+      "hint": "单个文本附件生成预览的最大体积，超出部分截断并在界面上提示（附件内容随消息交宿主管道处理）。"
     },
     "show_reasoning_default": {
-      "description": "思考内容默认展开"
+      "description": "思考内容默认展开",
+      "hint": "开启后历史消息中的思考内容（reasoning）区块默认展开显示；流式期间始终自动展开、完成后自动收起。"
+    },
+    "user_display_name": {
+      "description": "用户显示名称",
+      "hint": "对话界面中用户消息的显示名称（默认 USER）。若宿主开启了「用户识别」（provider_settings.identifier），该名称还会作为用户 ID 随对话注入管道，供模型识别用户身份；注入侧实时生效，界面显示刷新页面后生效。"
     },
     "attachment_text_whitelist": {
-      "description": "文本附件后缀白名单"
+      "description": "文本附件后缀白名单",
+      "hint": "允许作为附件上传的文件后缀（不含点号，小写）；不在白名单内的文件会被拒收，图片走单独的通道。附件内容拼接由宿主管道完成。"
     }
   },
   "views": {

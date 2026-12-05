@@ -8,9 +8,9 @@
 
 <img src="docs/preview.png" alt="界面预览" width="880">
 
-![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A5%204.29-0098DC)
+![AstrBot](https://img.shields.io/badge/AstrBot-%E2%89%A5%204.30-0098DC)
 ![Python](https://img.shields.io/badge/Python-%E2%89%A5%203.12-0098DC)
-![Version](https://img.shields.io/badge/version-v0.5.1-CBFF40)
+![Version](https://img.shields.io/badge/version-v0.5.2-CBFF40)
 ![License](https://img.shields.io/badge/license-MIT-CBFF40)
 
 </div>
@@ -52,7 +52,7 @@
 
 ## 📦 安装
 
-**要求**：AstrBot ≥ 4.29、Python ≥ 3.12。**无需任何额外 pip 依赖**。
+**要求**：AstrBot ≥ 4.30、Python ≥ 3.12。**无需任何额外 pip 依赖**。
 
 - **方式一 · 本地上传（推荐）**：到 [Releases](https://github.com/AiE1487/astrbot_plugin_webUI/releases)
   下载 `astrbot_plugin_webui-vX.Y.Z.zip` → AstrBot 管理面板 → 插件管理 →
@@ -140,7 +140,7 @@ v0.5.0 起页面传输/初始化失败（网络异常、服务暂不可达等）
 | 打开 `http://<host>:6186` 提示「连接被拒绝」，**AstrBot 日志无任何相关输出** | 独立端口未启用（`standalone_enabled=false`）或改配置后**未重载插件**——端口没人监听 | 插件配置确认开启 → 插件管理里**重载插件** → 启动日志应出现 `[webui] 独立端口已启动: http://127.0.0.1:6186/...`；若出现 WARNING（如端口被占用）按提示改 `standalone_port` |
 | 启动日志出现 `独立端口未启动: aiohttp 不可用...` | 宿主环境缺 aiohttp | 正常 AstrBot 自带 aiohttp；出现此条说明宿主安装异常，检查宿主安装完整性 |
 | 远程机器打开独立端口，输入任何密码都提示「未设置访问密码…」 | 未设置 `standalone_password`，空密码策略只放行本机 | 设置 `standalone_password` 并重载插件；或改在本机浏览器访问 |
-| Dashboard 里找不到「对话」视图入口 | 宿主版本 < 4.29（无 Plugin Views 功能）或插件未启用/未重载 | 确认 AstrBot ≥ 4.29、插件已启用；安装/更新视图文件后需重载插件 |
+| Dashboard 里找不到「对话」视图入口 | 宿主版本 < 4.30（插件要求 AstrBot ≥ 4.30，低版本宿主拒绝加载；Plugin Views 功能自 4.29 起提供）或插件未启用/未重载 | 确认 AstrBot ≥ 4.30、插件已启用；安装/更新视图文件后需重载插件 |
 | 内嵌视图白屏或一直停在加载屏 | 浏览器控制台（F12）会有具体报错 | 按 F12 报错定位；先用浏览器直开独立端口页 `http://127.0.0.1:6186`——能正常打开说明前端与传输无碍，问题多出在内嵌 bridge 通道 |
 | 内嵌视图顶部出现「流式不可用」横幅 | 父页面 bridge 不支持 SSE 通道（已知 4.29.x bridge 401 案例的降级链末端） | 回复仍会在生成完成后经历史刷新显示，属预期降级而非故障 |
 | 日志出现 `[webui] 独立端口未启用（standalone_enabled=false）...` | 配置关闭了独立端口（INFO 提示，非错误） | 按需开启或使用内嵌视图 |
@@ -174,7 +174,7 @@ v0.5.0 起页面传输/初始化失败（网络异常、服务暂不可达等）
 <details>
 <summary><b>真机验收清单（M1–M4，发布前逐项确认）</b></summary>
 
-- [ ] **M1 连通**：① 内嵌视图能打开且 `GET health` 返回 `{status:"ok", version:"v0.5.1"}`；
+- [ ] **M1 连通**：① 内嵌视图能打开且 `GET health` 返回 `{status:"ok", version:"v0.5.2"}`；
       ② 若注入 bridge 401/缺失，自研 postMessage 客户端自动生效；
       ③ 独立端口可登录（空密码本机免密、设密码后他机可登录、连错 5 次锁 60s）；
 - [ ] **M2 对话与流式**：① 选人格发消息流式出字；② 思考模型 reasoning 实时显示；
@@ -205,7 +205,7 @@ v0.5.0 起页面传输/初始化失败（网络异常、服务暂不可达等）
   重试」错误态属预期（v0.5.0 起移除 mock 演示模式）；UI 体验请用独立端口页或
   Dashboard 内嵌视图；
 - stub 自测：`.venv/bin/python.exe tests/selftest.py`（stub 宿主下验证 core/
-  全链路，当前 405 项断言）；
+  全链路，当前 426 项断言）；
 - 打包校验：astrbot-plugin-dev skill 的 `scripts/package_plugin.py
   <插件目录> --check`（0 ERROR 后打包；zip 顶层目录 = 插件名）。
 

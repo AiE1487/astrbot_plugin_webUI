@@ -1,5 +1,45 @@
 # 更新日志
 
+## v0.5.2（2026-12-05）
+
+宿主 4.30.x 兼容修复 + 新建会话 id 改 4 位十六进制 + 配置面板英文界面文案修复
+（后端为主 + i18n；**宿主要求升至 ≥ 4.30**，见下）。
+
+- **宿主 4.30.x 兼容修复**（后端）：宿主升级 AstrBot 4.30.3 后发消息报
+  ``PlatformMessageHistoryManager.insert() got an unexpected keyword argument
+  'llm_checkpoint_id'``——根因是宿主 4.30 大版本把平台历史 insert 的关键字
+  参数与 webchat 会话队列 payload 键从 ``llm_checkpoint_id`` 统一改名为
+  ``turn_id``。插件注入链全线对齐 4.30.3 形状：``inject_user_message`` 的
+  insert 关键字、会话队列 payload 键与返回 dict 键、``consume_generation`` /
+  ``save_bot_history`` 形参及内部调用、``chat_service`` 消费键同步改名，相关
+  调用点注释出处逐处对照 4.30.3 实源刷新。语义不变：turn_id 仍是注入时自生成
+  的同源 uuid4hex，用户行与 bot 行共用；不做 4.29 双兼容，
+  ``metadata.yaml`` 的 ``astrbot_version`` 随之抬到 ``>=4.30,<5``（低版本宿主
+  不再加载本插件）。
+- **新建会话 id 改为 4 位十六进制**（后端）：新建会话 cid 从 32 位 uuid4hex
+  改为固定 4 位小写 hex（``[0-9a-f]{4}``，``secrets`` 加密安全随机），id 空间
+  上限 65536。生成纪律：候选选出后先进程内同步登记（``_RESERVED_CIDS``，先于
+  任何 await，封死「占用查询与创建之间」的并发窗口）→ 查宿主
+  platform_session 与 legacy 归档是否占用 → 被占换候选重试，最多 16 次；
+  全碰撞抛 ``CidGenerationError``，routes 映射为 ``POST conversations`` 的
+  500 契约错误包 ``{code, error:"cid_exhausted", message}``（干净 JSON 无
+  堆栈，message 指导清理旧会话后重试；正常运营下 65536 空间几乎不可能耗尽）。
+  占用查询不可用（桩/宿主降级）时保持旧行为接受候选、不阻断新建；会话删除后
+  cid 不回收复用。存量 32 位 cid 会话与 v0.1.x legacy 归档**不做迁移不改名**，
+  列表 / 打开 / 历史 / 发送 / 删除各环节照常可用（前端一直把 cid 当不透明
+  字符串，对本次变更无感知）。
+- **配置面板英文界面文案修复**（i18n）：v0.3.6 新增的配置项
+  ``user_display_name`` 此前未录入 ``.astrbot-plugin/i18n/`` 双语言 config
+  段，英文界面 Dashboard 配置面板回退显示 schema 中文原文；且既有 8 个配置键
+  均只有 description 无 hint，英文界面下所有 hint 都显示为中文。现 en-US /
+  zh-CN config 段补齐 ``user_display_name`` 条目并为 8 键各补 hint（zh 与
+  schema 中文逐字一致，en 为完整英文翻译）；selftest 新增 I 组 i18n config
+  契约检查（双语言键集合 == schema 全键、每条目 description+hint 非空）防
+  回归。
+- 自测新增 C 组碰撞纪律块（C31–C37：platform_session / legacy 归档占用重试、
+  耗尽抛错不落库、查询降级接受候选、并发新建候选不同、存量 32 位 cid 全环节
+  回归）、E12b/E12c 耗尽错误包映射与 I 组契约检查，共 426 项断言全过。
+
 ## v0.5.1（2026-11-29）
 
 搜索结果引用渲染（前端）。

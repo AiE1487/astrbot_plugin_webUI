@@ -6,28 +6,40 @@
   },
   "config": {
     "standalone_enabled": {
-      "description": "Enable standalone port page"
+      "description": "Enable standalone port page",
+      "hint": "When enabled, the plugin additionally listens on an HTTP port (default http://127.0.0.1:6186/) offering the same UI as the Dashboard embedded view as a standalone entry; when disabled, the view is only reachable from the plugin view inside the WebUI (the startup log notes the current entry state). Reload the plugin after changing."
     },
     "standalone_port": {
-      "description": "Standalone port"
+      "description": "Standalone port",
+      "hint": "Port the standalone page listens on; change it if it conflicts with another port-based plugin. Reload the plugin after changing."
     },
     "standalone_password": {
-      "description": "Standalone access password"
+      "description": "Standalone access password",
+      "hint": "When left empty, the standalone port is only reachable from localhost (127.0.0.1); once set, login with this password is required. It remains plaintext in the config file — do not share it."
     },
     "max_concurrent_generations": {
-      "description": "Max concurrent generations"
+      "description": "Max concurrent generations",
+      "hint": "Maximum number of streaming generations the whole plugin may run at the same time; each conversation allows only one generation task at a time, and new sends beyond the limit are rejected with a notice."
     },
     "upload_image_max_mb": {
-      "description": "Image upload limit (MB)"
+      "description": "Image upload limit (MB)",
+      "hint": "Max size per uploaded image; the host enforces an extra 64MB hard cap, and the frontend compresses images to a long edge of 2048 or less before sending."
     },
     "upload_text_max_kb": {
-      "description": "Text attachment limit (KB)"
+      "description": "Text attachment limit (KB)",
+      "hint": "Max size for a single text attachment's preview; content beyond it is truncated with a notice in the UI (attachment content is handed to the host pipeline along with the message)."
     },
     "show_reasoning_default": {
-      "description": "Expand reasoning blocks by default"
+      "description": "Expand reasoning blocks by default",
+      "hint": "When enabled, reasoning blocks in history messages are expanded by default; they always auto-expand while streaming and collapse once finished."
+    },
+    "user_display_name": {
+      "description": "User display name",
+      "hint": "Display name for user messages in the chat (default USER). If the host enables user identification (provider_settings.identifier), this name is also injected into the pipeline as the user ID so the model can recognize the user; applies live on the injection side, and takes effect in the UI after a page refresh."
     },
     "attachment_text_whitelist": {
-      "description": "Text attachment extension whitelist"
+      "description": "Text attachment extension whitelist",
+      "hint": "File extensions allowed as text attachments (no leading dot, lowercase); files outside the whitelist are rejected, images go through a separate channel. Stitching attachment content is done by the host pipeline."
     }
   },
   "views": {

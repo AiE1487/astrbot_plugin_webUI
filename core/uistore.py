@@ -70,7 +70,8 @@ def ui_store_path(data_dir: Path) -> Path:
 def conversation_file(data_dir: Path, cid: str) -> Path:
     """返回某会话的归档文件路径：``<data_dir>/ui_history/<cid>.json``。
 
-    cid 由路由层保证为 uuid4hex；此处仍做一次防御性校验。
+    cid 由路由层保证为合法会话 id（新建 4 位小写 hex；v0.1.x legacy 归档为
+    32 位 uuid4hex）；此处仍做一次防御性校验。
     """
     if not cid or "/" in cid or "\\" in cid or cid in (".", ".."):
         raise ValueError(f"非法会话 id: {cid!r}")

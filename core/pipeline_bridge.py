@@ -1,13 +1,14 @@
 """宿主对接唯一层：webchat 队列注入 + back_queue 消费翻译 + 级联删除（v0.2）。
 
-契约（UserPlan/开发计划.md §0.2，已对照宿主 4.29.4 实源逐条验证）：
+契约（UserPlan/开发计划.md §0.2，已对照宿主实源逐条验证：4.29.4 初证、4.30.3 复核）：
 
 - 插件事务层 = 「webchat 事件注入者 + back_queue 消费者」：会话管理、请求
   拼接（人格/历史/begin_dialogs）、工具注入（全宿主工具面）全部归还后端；
-- 会话标识映射：插件 ``cid``（uuid4hex）= 宿主 ``platform_sessions.session_id``；
+- 会话标识映射：插件 ``cid``（新建 = 4 位小写 hex；存量 32 位 uuid4hex 照常
+  可用）= 宿主 ``platform_sessions.session_id``；
   umo = ``webchat:FriendMessage:webchat!astrbot_plugin_webui!<cid>``（固定
   creator，与官方 WebChat 会话列表天然隔离——dashboard 会话页按 creator 过滤）；
-- 注入顺序（对标 dashboard/services/chat_service.py:1332-1385 实源）：
+- 注入顺序（对标 dashboard/services/chat_service.py:1419-1511 实源）：
   ① 用户消息先落平台历史 ``message_history_manager.insert``（dashboard 对
   webchat 私聊的唯一用户落库点，插件注入必须自补）；② ``get_or_create_back_queue``
   （首参名 ``request_id``，按位置传参）；③ 会话队列 ``put((creator, cid, payload))``；
@@ -35,29 +36,29 @@
 - 主动消息被动通道（v0.5.0 条目4）：``create_passive_watch(cid)`` 逐字镜像宿主
   dashboard live_chat 的 ``ws_sub_`` 范式（request_id=``ws_sub_webui_<hex>``，
   只用 get_or_create_back_queue/put/remove，不触 set_listener/clear_listener）；
-  适配器语义（webchat_adapter.py:86-134 实源）：空闲期主动消息投 watch 队列 +
+  适配器语义（webchat_adapter.py:111-170 实源）：空闲期主动消息投 watch 队列 +
   兜底落库、生成中只投非 ws_sub_ 流队列（watch 收不到，与生成排水天然互不
   干扰）、仅被动队列时投帧后仍兜底落库（历史持久化由宿主保证）；生成中主动
   帧并入当前回复属宿主一致语义（message_id==gen_id），插件不硬造区分逻辑；
-- 级联删除对标宿主 chat_service.delete_session_internal（:1415-1463 实源）：
+- 级联删除对标宿主 chat_service.delete_session_internal（:1541-1595 实源）：
   平台历史删除**必须显式传超大 offset_sec**（宿主默认 86400 只删最近 24h）。
 
-宿主 API 实证（v4.29.4）：
+宿主 API 实证（v4.30.3）：
 - ``context.message_history_manager``（PlatformMessageHistoryManager，
-  core_lifecycle.py:235）/ ``context.conversation_manager``（:232）/
-  ``context.get_db()``（star/context.py:846）；
-- ``webchat_queue_mgr`` 为模块级单例（webchat_queue_mgr.py:207）；
-  ``active_event_registry`` 同（active_event_registry.py:192）；
+  core_lifecycle.py:226）/ ``context.conversation_manager``（:221）/
+  ``context.get_db()``（star/context.py:882）；
+- ``webchat_queue_mgr`` 为模块级单例（webchat_queue_mgr.py:242）；
+  ``active_event_registry`` 同（active_event_registry.py:215）；
 - webchat 适配器无条件实例化（platform/manager.py:115-117），注入必被消费；
 - bot 历史落库形状 = ``build_bot_history_content`` 同构
   ``{"type":"bot","message":parts, "reasoning"?, "agent_stats"?}``，sender
-  固定 ``"bot"``（chat_service.py:906-923 实源）。
+  固定 ``"bot"``（chat_service.py:929-968 实源）。
 
 关于 ``BotMessageAccumulator``：契约允许二选一（导入宿主实现 / 本地复刻）。
 本地复刻的理由：宿主实现位于 ``astrbot.dashboard.services.chat_service``，
 导入即拖起 dashboard 全栈（chunked_upload_service、SQLAlchemy 模型树等），
-插件加载期代价高且随宿主版本漂移风险大；本地复刻逐行对齐宿主实源（:160-275）
-与 ``build_bot_history_content``（:141-157），并注明对照行号。
+插件加载期代价高且随宿主版本漂移风险大；本地复刻逐行对齐宿主实源（:180-338）
+与 ``build_bot_history_content``（:161-177），并注明对照行号。
 """
 
 import asyncio
@@ -86,7 +87,7 @@ HISTORY_DELETE_OFFSET_SEC = 99999999
 LIST_PAGE_SIZE = 10000
 
 # back_queue 媒体帧前缀 -> (帧类型, 媒体 part 类型)；file/video 帧的 data 为
-# "[FILE]<stored>|<display>"（webchat_event.py:114-183 实源）
+# "[FILE]<stored>|<display>"（webchat_event.py:143-210 实源）
 _MEDIA_FRAME_PREFIXES = {
     "image": "[IMAGE]",
     "record": "[RECORD]",
@@ -95,11 +96,11 @@ _MEDIA_FRAME_PREFIXES = {
 }
 
 # 宿主把工具执行异常以 "error: " 前缀塞进 result 内容
-# （tool_loop_agent_runner.py:1414-1418 实源），据此做 result|error 互斥切分
+# （agent/runners/tool_loop_agent_runner.py:1887-1892 实源），据此做 result|error 互斥切分
 TOOL_ERROR_PREFIX = "error: "
 
 # 被动 watch 通道 request_id 前缀：**必须**以宿主约定前缀 ``ws_sub_`` 开头
-# （webchat_adapter.py:95-98 只把非 ws_sub_ 前缀视为流式队列；:125-132 仅纯
+# （webchat_adapter.py:125-127 只把非 ws_sub_ 前缀视为流式队列；:158-170 仅纯
 # 被动队列存在时才兜底 _save_proactive_message 落库——自造其它前缀会吞掉落库，
 # 刷新后历史消失）。``ws_sub_webui_`` 在宿主前缀之上加了插件命名空间段，避免
 # 与 dashboard live_chat 的随机 ``ws_sub_<hex>`` 混淆（uuid4 碰撞概率为 0）。
@@ -116,7 +117,7 @@ def build_umo(cid: str) -> str:
     Returns:
         形如 ``webchat:FriendMessage:webchat!astrbot_plugin_webui!<cid>`` 的
         字符串（与宿主 ``build_webchat_unified_msg_origin`` 逐字段同构，
-        chat_service.py:361-374 实源）。
+        chat_service.py:422 实源）。
     """
     return f"{UMO_PLATFORM}:{UMO_TYPE}:{SESSION_PREFIX}{cid}"
 
@@ -183,7 +184,7 @@ def conversation_manager(context: Context):
 
 # ---------------------------------------------------------------------------
 # bot 历史积累器（本地复刻宿主 BotMessageAccumulator，对照
-# dashboard/services/chat_service.py:102-275 实源逐行对齐）
+# dashboard/services/chat_service.py:122-338 实源逐行对齐）
 # ---------------------------------------------------------------------------
 
 
@@ -241,7 +242,7 @@ def build_bot_history_content(
 
 
 class BotMessageAccumulator:
-    """bot 侧消息 parts 积累器（宿主同名类 :160-275 的本地复刻）。"""
+    """bot 侧消息 parts 积累器（宿主同名类 :180-338 的本地复刻）。"""
 
     def __init__(self) -> None:
         self.parts: list[dict] = []
@@ -342,10 +343,10 @@ def _parse_json_object(raw_text: str) -> dict | None:
 
 
 def read_streaming_response(context: Context) -> bool:
-    """读宿主流式配置 ``provider_settings.streaming_response``（default.py:161）。
+    """读宿主流式配置 ``provider_settings.streaming_response``（config/default.py:168）。
 
     宿主 agent 子阶段在 ``event.get_extra("enable_streaming")`` 非 None 时以
-    注入 flags **覆盖**该配置（internal.py:176-177 / third_party.py:355 实源），
+    注入 flags **覆盖**该配置（internal.py:145-146 / third_party.py:377-378 实源），
     因此注入前必须回读真实配置值，不能再无条件强制流式。
 
     Args:
@@ -367,7 +368,7 @@ def read_streaming_response(context: Context) -> bool:
 
 
 def strip_message_parts_path_fields(message_parts: list[dict]) -> list[dict]:
-    """剥掉 parts 的 ``path`` 字段（宿主落库同款，message_parts_helper.py:57）。"""
+    """剥掉 parts 的 ``path`` 字段（宿主落库同款，message_parts_helper.py:140）。"""
     return [{k: v for k, v in part.items() if k != "path"} for part in message_parts if isinstance(part, dict)]
 
 
@@ -379,14 +380,14 @@ async def inject_user_message(
 ) -> dict:
     """把一条用户消息注入 webchat 管道（§0.2 注入三步，顺序固定）。
 
-    ① 用户消息先落平台历史（sender/llm_checkpoint_id 自补）；② 创建 back_queue
+    ① 用户消息先落平台历史（sender/turn_id 自补）；② 创建 back_queue
     （``get_or_create_back_queue(gen_id, cid)`` 按位置传参，首参名 request_id）；
     ③ 会话队列 ``put((creator, cid, payload))``，payload 含
-    ``{"message", "flags", "message_id", "llm_checkpoint_id"}``
+    ``{"message", "flags", "message_id", "turn_id"}``
     （selected_provider/selected_model 留空走 umo 绑定）。**不调用 set_listener**。
 
     Returns:
-        ``{"back_queue": asyncio.Queue, "llm_checkpoint_id": str}``。
+        ``{"back_queue": asyncio.Queue, "turn_id": str}``。
 
     Raises:
         PipelineBridgeError: 宿主队列设施不可用或注入失败。
@@ -394,19 +395,19 @@ async def inject_user_message(
     mgr = webchat_queue_mgr()
     checkpoint = uuid.uuid4().hex
     try:
-        # ① 用户消息落平台历史（dashboard 唯一用户落库点在 chat_service.py:1332-1339，
-        #    插件注入必须自补；签名按 platform_message_history_mgr.py:11-31 实源）
+        # ① 用户消息落平台历史（dashboard 唯一用户落库点在 chat_service.py:1419-1431，
+        #    插件注入必须自补；签名按 platform_message_history_mgr.py:11-30 实源）
         await message_history_manager(context).insert(
             platform_id=UMO_PLATFORM,
             user_id=cid,
             content={"type": "user", "message": strip_message_parts_path_fields(parts)},
             sender_id=PLUGIN_CREATOR,
             sender_name=PLUGIN_CREATOR,
-            llm_checkpoint_id=checkpoint,
+            turn_id=checkpoint,
         )
         # ② back_queue（按位置传参：request_id, conversation_id）
         back_queue = mgr.get_or_create_back_queue(gen_id, cid)
-        # ③ 会话队列注入（tuple 形状同宿主 chat_service.py:1366-1385）；
+        # ③ 会话队列注入（tuple 形状同宿主 chat_service.py:1486-1511）；
         #    enable_streaming 回读宿主配置（read_streaming_response），enable_reasoning 恒开
         chat_queue = mgr.get_or_create_queue(cid)
         await chat_queue.put(
@@ -420,7 +421,7 @@ async def inject_user_message(
                         "enable_reasoning": True,
                     },
                     "message_id": gen_id,
-                    "llm_checkpoint_id": checkpoint,
+                    "turn_id": checkpoint,
                 },
             )
         )
@@ -428,7 +429,7 @@ async def inject_user_message(
         raise
     except Exception as exc:  # noqa: BLE001 —— 注入失败统一包装
         raise PipelineBridgeError(f"webchat 注入失败 cid={cid}: {exc}") from exc
-    return {"back_queue": back_queue, "llm_checkpoint_id": checkpoint}
+    return {"back_queue": back_queue, "turn_id": checkpoint}
 
 
 def remove_back_queue(gen_id: str) -> None:
@@ -451,7 +452,7 @@ def create_passive_watch(cid: str) -> tuple[str, asyncio.Queue]:
     即可按 cid 寻址投递。**不触碰 set_listener/clear_listener**（会顶掉
     webchat 适配器全局唯一回调，webchat_queue_mgr.py:129-148）。
 
-    语义（webchat_adapter.py:86-134 实源）：
+    语义（webchat_adapter.py:111-170 实源）：
     - 空闲期主动消息：投进本队列 + 兜底 ``_save_proactive_message`` 落库；
     - 生成中（存在非 ws_sub_ 流队列）：主动帧只投流队列，本队列收不到帧；
     - 仅被动队列存在：投帧后仍兜底落库（历史由宿主持久化，插件不补写）。
@@ -486,8 +487,9 @@ def apply_sender_identity(plugin, event) -> None:
     """用户识别联动：把配置的用户名写入插件命名空间 webchat 事件的 sender 身份。
 
     宿主构建 LLM 请求时若 ``provider_settings.identifier``（用户识别）开启，会把
-    ``event.message_obj.sender`` 的 user_id / nickname 前缀进系统提示
-    （astr_main_agent.py:999-1002 ``_append_system_reminders`` 实源）。webchat
+    ``event.message_obj.sender`` 的 user_id / nickname 以 <system_reminder> 追加为
+    额外用户内容（req.extra_user_content_parts；agent_input.py:77-126
+    ``append_system_reminders`` 实源，:92-95 仍读 sender）。webchat
     适配器从队列 tuple 首元素同时派生 sender 与 session_id/umo
     （webchat_adapter.py ``convert_message`` 实源），二者在宿主侧硬绑定，因此
     不能直接改注入 creator（会搬家会话命名空间、断掉既有绑定）——改由管线
@@ -503,7 +505,7 @@ def apply_sender_identity(plugin, event) -> None:
 
     Notes:
         - 宿主侧 ``identifier`` 每事件实时读取（``context.get_config()`` 即全局
-          配置，与 ``_append_system_reminders`` 的主源 ``config.provider_settings``
+          配置，与 ``append_system_reminders`` 的主源 ``config.provider_settings``
           同源）；桩环境/宿主缺失时静默跳过（联动是增量功能，不阻塞对话）。
         - Dashboard 登录名恰为 ``astrbot_plugin_webui`` 的极端场景会命中本插件
           命名空间（可忽略；官方 sender 本就是该登录名，改写无实害）。
@@ -539,7 +541,7 @@ def usage_from_agent_stats(agent_stats: dict | None) -> dict:
     """agent_stats（AgentStats.to_dict()）-> 契约 usage ``{"output","total"}``。
 
     token_usage = TokenUsage ``{input_other, input_cached, output}``
-    （provider/entities.py:422-436 实源，total = input_other+input_cached+output）。
+    （provider/entities.py:424-452 实源，total = input_other+input_cached+output）。
     """
     stats = agent_stats if isinstance(agent_stats, dict) else {}
     token_usage = stats.get("token_usage")
@@ -558,9 +560,9 @@ def stats_from_agent_stats(agent_stats: dict | None) -> dict:
     按会话内各消息 stats 原始计数累计聚合（store.js cacheAggregateOf），
     消费该字段做展示的路径不再存在，保留字段仅为契约兼容。
     ``context_tokens`` = AgentStats.
-    current_context_tokens（最近一次 LLM 请求的输入 token 数，response.py:23
+    current_context_tokens（最近一次 LLM 请求的输入 token 数，agent/response.py:44
     实源）；``max_context_tokens`` 恒 ``None``：宿主 provider 配置确有
-    ``max_context_tokens`` 字段（tool_loop_agent_runner.py:252 经
+    ``max_context_tokens`` 字段（astr_agent_runtime/execution.py:63 经
     ``provider.provider_config`` 读取），但 AgentStats 帧不携带该值，consume
     期解析当前会话选中的 provider 需额外 umo 绑定查询且随模型元数据自动填充
     （0 = 未知），无可靠单帧来源故不硬造（前端有 noMax 兜底文案）。
@@ -614,7 +616,7 @@ async def consume_generation(
     cid: str,
     gen_id: str,
     back_queue,
-    llm_checkpoint_id: str | None,
+    turn_id: str | None,
     emit,
     idle_timeout: float | None = None,
     data_dir: Path | None = None,
@@ -631,15 +633,15 @@ async def consume_generation(
         cid_bind: 媒体附件绑定的会话 cid（None 不绑定）。
 
     finally 中**必须** ``remove_back_queue(gen_id)``（队列泄漏纪律，
-    webchat_queue_mgr.py:48-84 + chat_service.py:1263 实源）。
+    webchat_queue_mgr.py:48-97 + chat_service.py:1353 实源）。
     """
     mgr = webchat_queue_mgr()
     timeout = IDLE_TIMEOUT_SECONDS if idle_timeout is None else float(idle_timeout)
     accumulator = BotMessageAccumulator()
-    # stats 双变量（评审修正 A；对齐 dashboard chat_service.py:1144-1149/:1125）：
+    # stats 双变量（评审修正 A；对齐 dashboard chat_service.py:1237-1245/:1163-1171）：
     # last_agent_stats = 最近一次 agent_stats 帧（done.usage 数据源，flush 不重置，
     # 对齐 dashboard run.agent_stats 语义）；pending_stats = 待落库绑定 stats
-    # （flush 落行后重置，对齐 dashboard pending_agent_stats 语义）。若 flush 把
+    # （flush 落行后重置，对齐 dashboard save_reply 落行绑定 stats 语义）。若 flush 把
     # 两者一并清空且 end 前无新 stats 帧，done.usage 会全零。
     last_agent_stats: dict = {}
     pending_stats: dict = {}
@@ -736,7 +738,7 @@ async def consume_generation(
                     # flush 事件，末段保留到 end 落库，done.message_id 恒为真实
                     # 历史行 id（随机兜底分支结构性不可达，与条目6 前端按
                     # message_id 幂等合并精确衔接）。判据对齐 dashboard
-                    # chat_service.py:1203-1216（非流式 + chain_type 不属
+                    # chat_service.py:1326-1331（非流式 + chain_type 不属
                     # tool_call/tool_call_result）——reasoning/tool_call/
                     # tool_call_result 帧已由上方分支结构排除、不触发切段；flush
                     # 只在有内容时落行（agent_stats 帧先于正文帧到达的真实时序下，
@@ -744,7 +746,7 @@ async def consume_generation(
                     # 的行，避免拆行后 stats 双计）。
                     if not streaming and accumulator.has_content():
                         saved_row = await save_bot_history(
-                            context, cid, accumulator, pending_stats, llm_checkpoint_id
+                            context, cid, accumulator, pending_stats, turn_id
                         )
                         row_id = getattr(saved_row, "id", None) if saved_row is not None else None
                         if row_id:
@@ -755,7 +757,7 @@ async def consume_generation(
                     if text:
                         emit("text_delta", {"delta": text})
             elif frame_type in _MEDIA_FRAME_PREFIXES:
-                # 宿主已自行落盘 data/attachments/（webchat_event.py:114-183 实源，
+                # 宿主已自行落盘 data/attachments/（webchat_event.py:143-210 实源，
                 # 宿主不注册 db）：插件解析文件名 -> db.insert_attachment -> 插件索引
                 # -> 历史 part + 契约 meta（media 事件实时上屏，前端生成期间可见）
                 stored_name, display_name = _split_media_payload(frame_type, data)
@@ -769,11 +771,11 @@ async def consume_generation(
             elif frame_type == "actionrow" and isinstance(data, dict):
                 accumulator.add_part({"type": "actionrow", **data})  # 历史忠实（无 SSE 映射）
             elif frame_type == "end":
-                # 管道收尾（scheduler.py:96-100 event.send(None)）：末段保留至此
+                # 管道收尾（scheduler.py:143 event.send(None)）：末段保留至此
                 # 落库（修正 B：非流式多段时 done.message_id = 真实末行 id），bot
                 # 历史落库后 done；usage 取 last_agent_stats（flush 不重置它，
                 # end 前无新 stats 帧也不会全零）
-                saved_row = await save_bot_history(context, cid, accumulator, pending_stats, llm_checkpoint_id)
+                saved_row = await save_bot_history(context, cid, accumulator, pending_stats, turn_id)
                 row_id = getattr(saved_row, "id", None) if saved_row is not None else None
                 message_id = f"m_{row_id}" if row_id else f"m_{uuid.uuid4().hex}"
                 usage = usage_from_agent_stats(last_agent_stats)
@@ -811,8 +813,8 @@ async def register_media_frame(
     """把宿主已落盘的 bot 媒体文件注册进 db 与插件索引，返回 part + 契约 meta。
 
     宿主发媒体帧时已把文件写入 ``data/attachments/<stored_name>`` 并**不注册
-    db**（webchat_event.py:114-183 实源）；插件补注册（等同官方
-    ``create_attachment_part_from_existing_file`` 行为，message_parts_helper.py:423-457）。
+    db**（webchat_event.py:143-210 实源）；插件补注册（等同官方
+    ``create_attachment_part_from_existing_file`` 行为，message_parts_helper.py:506-540）。
 
     Returns:
         ``{"part": {"type","attachment_id","filename"}, "meta": {file_id,kind,
@@ -842,9 +844,9 @@ async def save_bot_history(
     cid: str,
     accumulator: BotMessageAccumulator,
     agent_stats: dict,
-    llm_checkpoint_id: str | None,
+    turn_id: str | None,
 ):
-    """bot 历史落库（宿主 ``save_bot_message`` 同款，chat_service.py:906-923 实源）。
+    """bot 历史落库（宿主 ``save_bot_message`` 同款，chat_service.py:929-968 实源）。
 
     Returns:
         平台历史记录（含自增 id，供 done.message_id）；无内容或失败返回 None。
@@ -860,7 +862,7 @@ async def save_bot_history(
             content=content,
             sender_id="bot",
             sender_name="bot",
-            llm_checkpoint_id=llm_checkpoint_id,
+            turn_id=turn_id,
         )
     except Exception as exc:  # noqa: BLE001 —— 落库失败不影响 SSE 终态
         logger.exception(f"[webui] bot 历史落库失败 cid={cid}: {exc}")
@@ -875,7 +877,7 @@ async def save_bot_history(
 def request_stop(umo: str) -> int:
     """优雅中止某 umo 的全部活跃 Agent 运行（不 stop_event，部分回复照常落历史）。
 
-    对标宿主 stop_session（chat_service.py:1393-1402 实源）。
+    对标宿主 stop_session（chat_service.py:1519-1529 实源）。
     """
     return active_event_registry().request_agent_stop_all(umo)
 
@@ -928,7 +930,7 @@ async def new_conversation(
     title: str | None,
     persona_id: str | None,
 ) -> str:
-    """宿主新建 conversation（自动写 sel_conv_id，conversation_mgr.py:122-123 实源）。
+    """宿主新建 conversation（自动写 sel_conv_id，conversation_mgr.py:312 实源，new_conversation :279 起）。
 
     Returns:
         conv_id（宿主 uuid）——**与 cid 是双主键**。
@@ -974,7 +976,7 @@ async def delete_conversations_by_user_id(context: Context, umo: str) -> None:
 
 
 async def cascade_delete_session(context: Context, cid: str, data_dir: Path | None = None) -> None:
-    """会话级联删除（§0.2；对标宿主 delete_session_internal :1415-1463 实源）。
+    """会话级联删除（§0.2；对标宿主 delete_session_internal :1541-1595 实源）。
 
     步骤（消费者任务由 chat_service.cancel_generation_tasks 先行取消）：
     ① request_agent_stop_all(umo)；② delete_conversations_by_user_id(umo)；
@@ -1012,7 +1014,7 @@ async def cascade_delete_session(context: Context, cid: str, data_dir: Path | No
     webchat_queue_mgr().remove_queues(cid)
     await delete_platform_session(context, cid)
 
-    # db 附件记录与磁盘文件（宿主 delete_attachments 同款，chat_service.py:1533-1553）
+    # db 附件记录与磁盘文件（宿主 delete_attachments 同款，chat_service.py:1664-1683）
     db = get_db(context)
     for attachment_id in attachment_ids:
         try:
