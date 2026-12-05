@@ -758,6 +758,18 @@ async def _test_conversation_service() -> None:
     check("C16 列表项契约键", set(shape.keys()) == {"cid", "title", "persona_id", "updated_at"}, str(shape.keys()))
     check("C17 updated_at ISO 带时区", "T" in shape["updated_at"])
 
+    # 生效人格解析（AI 名称标签数据源）：绑定有效原样返回；绑定缺省/已删人格
+    # 回退该会话 umo 默认人格（persona_service.get_persona_for_conversation，
+    # 与宿主 LLM 时解析同口径），前端不再回退显示 "AI"
+    check("C17b 绑定有效人格原样返回", shape["persona_id"] == "p1", shape["persona_id"])
+    check("C17c 新建响应回填生效人格（None -> 默认）", older["persona_id"] == "p1", older["persona_id"])
+    gone = await conversation_service.create_conversation(context, "p_gone", None)
+    gone_item = next(
+        i for i in await conversation_service.list_conversations(context, sandbox) if i["cid"] == gone["cid"]
+    )
+    check("C17d 已删人格回退默认人格", gone_item["persona_id"] == "p1", gone_item["persona_id"])
+    check("C17e 宿主侧绑定不回写（保持 p_gone）", cm.convs[gone["conversation_id"]].persona_id == "p_gone")
+
     # 历史读取：平台历史映射（user + bot 含 reasoning/tools/usage/stats/attachments）
     cid1 = info["cid"]
     hm = context.message_history_manager

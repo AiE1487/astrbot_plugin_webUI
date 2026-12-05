@@ -7,7 +7,8 @@
  *   不重建整列表；store 层已按微任务合并同帧多次事件，markdown 重渲染再经
  *   100ms 时间节流合帧（setTimeout 兜底，后台标签页 rAF 不触发的场景也能渲染）。
  * - 正文与用户输入均经 markdown.js 渲染（DOM 构建，零 innerHTML）；
- * - AI 消息的 meta 标签显示当前会话人格名（无人格时回退 "AI"）；
+ * - AI 消息的 meta 标签显示当前会话生效人格名（绑定缺省/已删时按默认人格
+ *   名展示，无人格时回退 "AI"，与后端 persona_id 解析口径一致）；
  * - 搜索引用（C1）：助手消息正文 <ref>index</ref> 渲染为来源徽章（refs.js 从
  *   tools[].result 提取映射，markdown.js options.refs 消费），正文引用过的来源
  *   另以 chips 脚注列出；流式期间映射随 tool_result 增量重建、脚注随 100ms 合帧
@@ -205,10 +206,16 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
 
   /* ── 子结构构建 ─────────────────────────────────────── */
 
-  /** 当前会话的 AI 展示名：会话人格名（W2）；无人格回退 "AI"。 */
+  /**
+   * 当前会话的 AI 展示名：会话生效人格名（后端已对 persona_id 空缺/已删人格
+   * 回退默认人格）；绑定人格不在列表（如人格刚被删、列表未刷新）时回退默认
+   * 人格名，再回退 "AI"。与 renderChrome 头部/侧栏人格名口径一致（W2）。
+   */
   function assistantLabel() {
     const convo = store.conversationOf(currentCid);
-    return store.personaOf(convo?.persona_id)?.name ?? t("msg.roleAssistant", "AI");
+    return store.personaOf(convo?.persona_id)?.name
+      ?? store.state.personas.find((p) => p.is_default)?.name
+      ?? t("msg.roleAssistant", "AI");
   }
 
   /** 用户展示名（meta 行）：插件配置 user_display_name 优先，空回退 i18n 默认 USER。 */
@@ -583,7 +590,10 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
 
   /** @param {string} cid */
   function buildEmptyConversation(cid) {
-    const personaName = store.personaOf(store.conversationOf(cid)?.persona_id)?.name ?? "";
+    const convo = store.conversationOf(cid);
+    const personaName = store.personaOf(convo?.persona_id)?.name
+      ?? store.state.personas.find((p) => p.is_default)?.name
+      ?? "";
     return el("div", { class: "empty-state" },
       el("img", { src: "./assets/empty-state.svg", alt: "", class: "es-decoration" }),
       el("div", { class: "es-hint", text: t("empty.emptyConvoHint", "发送第一条消息，开始与「{persona}」的对话。")

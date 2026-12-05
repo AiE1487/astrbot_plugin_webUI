@@ -1,5 +1,31 @@
 # 更新日志
 
+## v0.5.3（2026-12-05）
+
+AI 名称显示人格名修复（后端 + 前端）。
+
+- **AI 消息名称显示当前会话生效人格名**（修复）：v0.3.1 引入的「消息 meta 行
+  显示人格名」此前仅在会话绑定了 persona_id 且人格列表能命中时生效——绑定
+  缺省（宿主 `new_conversation` 允许 `persona_id=None`，实际按默认人格回复）
+  或绑定的人格后来被删除时，meta 行与头像首字徽标回退显示字面 "AI"，与侧栏/
+  头部展示的人格名不一致（即「AI 的名称显示不是当前的人格名」）。现两级修复：
+  - **后端（权威）**：`conversation_service` 新增 `_effective_persona_id`——
+    经 `persona_service.get_persona_for_conversation` 解析会话生效人格（绑定
+    存在原样返回；缺省/已删除回退该会话 umo 的默认人格，与宿主 LLM 时解析
+    同口径；4.30.3 实源核对：`get_persona_v3_by_id` 对 None/空 id 返回 None、
+    `get_default_persona_v3(umo)` 按会话级配置解析并兜底内置
+    DEFAULT_PERSONALITY，不会返回 None）。`GET conversations` 列表项与
+    `create_conversation` 响应的 `persona_id` 均回填为生效人格。宿主侧绑定
+    **保持原值不回写**——`persona_id=None` 的「跟随默认人格」语义不冻结，
+    后续切换全局默认人格时旧会话照常跟随；解析失败（桩/宿主降级）回退原值，
+    不阻塞会话列表。
+  - **前端（防御 + 口径对齐）**：`message.js` 的 `assistantLabel` 回退链对齐
+    renderChrome/侧栏（人格列表命中 → 默认人格名 → "AI"），覆盖人格刚被删、
+    列表未刷新与 legacy 归档（persona_id 恒 None）等场景；空会话占位提示的
+    人格名同口径。头像首字徽标与等待行「{persona} 正在回复中」文案随之修正。
+- 自测新增 C17b–C17e（绑定有效原样返回 / 新建响应回填生效人格 / 已删人格
+  回退默认人格 / 宿主侧绑定不回写），共 430 项断言全过。
+
 ## v0.5.2（2026-12-05）
 
 宿主 4.30.x 兼容修复 + 新建会话 id 改 4 位十六进制 + 配置面板英文界面文案修复

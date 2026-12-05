@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from astrbot.api import logger
 from astrbot.api.star import Context
 
-from . import attachment_service, pipeline_bridge, uistore
+from . import attachment_service, persona_service, pipeline_bridge, uistore
 
 # 转发（persona_service / 老调用方沿用 conversation_service.build_umo 入口）
 PLUGIN_CREATOR = pipeline_bridge.PLUGIN_CREATOR
@@ -156,7 +156,9 @@ async def create_conversation(
     Returns:
         新会话信息 dict：``{cid, conversation_id, title, persona_id, updated_at}``；
         cid 为插件侧 4 位小写 hex（= platform_session.session_id），
-        conversation_id 为宿主 new_conversation 返回的 uuid（双主键）。
+        conversation_id 为宿主 new_conversation 返回的 uuid（双主键）；
+        ``persona_id`` 为展示用生效人格（入参 None 时解析默认人格，宿主侧
+        绑定保持 None——后续切换全局默认人格时旧会话跟随，不冻结）。
 
     Raises:
         CidGenerationError: 连续碰撞耗尽（4 位 hex 空间被占满）。
@@ -187,7 +189,7 @@ async def create_conversation(
         "cid": cid,
         "conversation_id": conv_id,
         "title": title or DEFAULT_TITLE,
-        "persona_id": persona_id,
+        "persona_id": await _effective_persona_id(context, cid, persona_id),
         "updated_at": _to_iso(None),
     }
 
@@ -234,6 +236,25 @@ async def rename_conversation(context: Context, cid: str, title: str) -> None:
     )
 
 
+async def _effective_persona_id(context: Context, cid: str, persona_id: str | None) -> str | None:
+    """解析会话生效人格 id（AI 名称标签的数据源）。
+
+    绑定的 persona_id 存在即原样返回；缺省（宿主 new_conversation 允许
+    persona_id=None，实际按默认人格回复）或已删除时回退该会话 umo 的默认
+    人格（``get_persona_for_conversation``，与宿主 LLM 时解析一致）。默认
+    人格解析失败（桩/宿主降级）返回原值，不让列表炸掉。
+    """
+    try:
+        persona = await persona_service.get_persona_for_conversation(
+            context, build_umo(cid), persona_id
+        )
+        resolved = persona.get("name") if isinstance(persona, dict) else None
+        return str(resolved) if resolved else persona_id
+    except Exception as exc:  # noqa: BLE001 —— 展示字段兜底，不阻塞会话列表
+        logger.warning(f"[webui] 会话生效人格解析失败（回退原值）cid={cid}: {exc}")
+        return persona_id
+
+
 async def list_conversations(context: Context, data_dir=None) -> list[dict]:
     """会话列表（GET conversations 数据源）：宿主 platform_sessions + legacy 归档。
 
@@ -242,8 +263,10 @@ async def list_conversations(context: Context, data_dir=None) -> list[dict]:
 
     Returns:
         dict 列表（updated_at 降序）：宿主项 ``{cid, title, persona_id,
-        updated_at}``；legacy 项追加 ``legacy: True, busy: False, persona_id:
-        None``（busy 由 routes 层并入宿主项）。
+        updated_at}``，``persona_id`` 为**会话生效人格**（绑定的 persona_id
+        缺省/已删除时回退该会话 umo 的默认人格，与宿主 LLM 时解析一致，
+        前端 AI 名称标签据此显示人格名）；legacy 项追加 ``legacy: True,
+        busy: False, persona_id: None``（busy 由 routes 层并入宿主项）。
     """
     sessions = await pipeline_bridge.platform_sessions_by_creator(context)
     items: list[dict] = []
@@ -255,11 +278,12 @@ async def list_conversations(context: Context, data_dir=None) -> list[dict]:
         if not cid:
             continue
         conv = await get_conversation(context, cid)
+        bound_persona_id = (getattr(conv, "persona_id", None) if conv is not None else None) or None
         items.append(
             {
                 "cid": cid,
                 "title": (getattr(conv, "title", None) if conv is not None else None) or DEFAULT_TITLE,
-                "persona_id": (getattr(conv, "persona_id", None) if conv is not None else None) or None,
+                "persona_id": await _effective_persona_id(context, cid, bound_persona_id),
                 "updated_at": _to_iso(getattr(session, "updated_at", None)),
                 "_sort_ts": _sort_ts(getattr(session, "updated_at", None)),
             }
