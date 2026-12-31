@@ -7,8 +7,9 @@
  * - 停止 → POST stop/<gen_id> 后等 stopped 终态落 UI（契约：服务端先落终态再 cancel）。
  * - 409 双分支文案：session_busy / concurrency_limit。
  * - 合并按钮（T1 多轮防抖合并发送）：busy 生成中把当前输入并入该会话的合并
- *   队列（store.queueMessage）；发送时把队列各项 + 当前输入拼成一条消息一次发出
- *   （sendMessage 签名不变，合并发生在 composer 组装层），成功后清空队列。
+ *   队列（store.queueMessage）；发送时按序收集队列各项与当前输入为显式
+ *   segments（v0.6.1：≥2 段时单换行 join 为正文 + 携带 segments 元数据，
+ *   单段沿用原单条发送），成功后清空队列。
  * - 统计栏（T4）：composer-inner 顶部 stats-bar，按 store.statsBarOf(当前 cid)
  *   渲染缓存命中率（累计口径：Σ缓存 / Σ(缓存+未命中+输出)，v0.4.3 起聚合在
  *   store）与上下文用量（stats 事件 / 历史恢复驱动；常驻栏位，
@@ -27,6 +28,20 @@ import { formatSize, toast } from "./panels.js"; // formatSize 与灯箱文件�
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
 const TEXT_EXTS = new Set(["txt", "md", "json", "csv", "py"]);
 const IMAGE_MAX_EDGE = 2048;
+// 窄视口输入区（≤600px）：占位文案换短版（单行不裁切），字号提至 16px（iOS 聚焦不放大）
+const NARROW_INPUT_QUERY = "(max-width: 600px)";
+// 输入框最大/最小高度（与 components.css #composer-input 的 max-height/min-height 对应）
+const INPUT_MAX_HEIGHT = 160;
+const INPUT_MIN_HEIGHT = 42;
+
+/** 当前是否窄视口输入（matchMedia 不可用时按桌面处理） */
+function isNarrowInput() {
+  try {
+    return window.matchMedia(NARROW_INPUT_QUERY).matches;
+  } catch {
+    return false;
+  }
+}
 
 /** @param {string} name */
 function extOf(name) {
@@ -349,11 +364,18 @@ export function createComposer({ root, store, api, t }) {
 
   /* ── 输入行 ─────────────────────────────────────────── */
 
+  /** 按当前视口取占位文案：窄屏短文案避免两行占位被输入框底边裁切 */
+  function placeholderText() {
+    return isNarrowInput()
+      ? t("composer.placeholderShort", "输入消息…")
+      : t("composer.placeholder", "输入消息，Enter 发送 / Shift+Enter 换行");
+  }
+
   const textarea = el("textarea", {
     id: "composer-input",
     rows: "1",
-    placeholder: t("composer.placeholder", "输入消息，Enter 发送 / Shift+Enter 换行"),
-    "aria-label": t("composer.placeholder", "输入消息，Enter 发送 / Shift+Enter 换行"),
+    placeholder: placeholderText(),
+    "aria-label": placeholderText(),
   });
 
   const attachBtn = el("button", {
@@ -383,13 +405,14 @@ export function createComposer({ root, store, api, t }) {
     onclick: () => onSend(),
   }, icon("send", { size: 16 }));
 
+  const mergeCount = el("span", { class: "merge-count", style: { display: "none" } });
   const mergeBtn = el("button", {
     class: "merge-btn",
     type: "button",
     "aria-label": t("composer.mergeTip", "并入下一条（合并发送）"),
     title: t("composer.mergeTip", "并入下一条（合并发送）"),
     onclick: () => mergeIntoQueue(),
-  }, icon("merge", { size: 16 }));
+  }, icon("merge", { size: 16 }), mergeCount);
 
   const stopBtn = el("button", {
     class: "stop-btn",
@@ -466,6 +489,10 @@ export function createComposer({ root, store, api, t }) {
       || sending
       || !store.state.currentCid
       || !hasReadyInput();
+    // 合并队列计数徽标（T1）：队列非空时在合并按钮右上角显示小方块计数，0 时隐藏
+    const queuedTotal = store.state.currentCid ? store.queuedOf(store.state.currentCid).length : 0;
+    mergeCount.textContent = queuedTotal > 0 ? String(queuedTotal) : "";
+    mergeCount.style.display = queuedTotal > 0 ? "" : "none";
     // 说明条：选中 legacy 会话时显示；切走时若脚注仍是该说明则清空（不覆盖其它提示）
     if (legacy) {
       setNote(legacyNoticeText(), "warning");
@@ -519,8 +546,14 @@ export function createComposer({ root, store, api, t }) {
       .filter((item) => item.meta)
       .map((item) => /** @type {any} */ (item.meta));
     if (!text && attachments.length === 0 && queuedItems.length === 0) return;
-    // T1 合并发送：队列各项文本 + 当前输入按序以空行拼接，附件拼接在队尾；
-    // sendMessage 签名不变（合并发生在 composer 组装层）
+    // T1 合并发送 + v0.6.1 用户侧分段：按序收集队列各项文本与当前输入（trim 后
+    // 非空才作为一段）得到 orderedSegments；≥2 段时以 "\n" join 为正文并随消息
+    // 携带显式段边界（后端落历史 segments 元数据、前端立即重切 N 个用户气泡），
+    // 单段按原单条发送；0 段（纯附件）沿用旧合并文本逻辑兼容既有附件链路。
+    const orderedSegments = [
+      ...queuedItems.map((item) => String(item?.text ?? "").trim()),
+      text,
+    ].filter((part) => part);
     const mergedText = [
       ...queuedItems.map((item) => String(item?.text ?? "")),
       text,
@@ -529,11 +562,23 @@ export function createComposer({ root, store, api, t }) {
       ...queuedItems.flatMap((item) => (Array.isArray(item?.attachments) ? item.attachments : [])),
       ...attachments,
     ];
+    let sendParams;
+    if (orderedSegments.length >= 2) {
+      sendParams = {
+        text: orderedSegments.join("\n"),
+        segments: orderedSegments,
+        attachments: mergedAttachments,
+      };
+    } else if (orderedSegments.length === 1) {
+      sendParams = { text: orderedSegments[0], segments: null, attachments: mergedAttachments };
+    } else {
+      sendParams = { text: mergedText, segments: null, attachments: mergedAttachments };
+    }
     sending = true;
     updateButtons();
     setNote(t("composer.sending", "发送中…"));
     try {
-      await store.sendMessage({ text: mergedText, attachments: mergedAttachments });
+      await store.sendMessage(sendParams);
       textarea.value = "";
       autoGrow();
       for (const key of [...pending.keys()]) removePending(key);
@@ -613,7 +658,13 @@ export function createComposer({ root, store, api, t }) {
 
   function autoGrow() {
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(160, Math.max(42, textarea.scrollHeight))}px`;
+    // scrollHeight 不含边框：计入上下边框后按 border-box 设高，否则 clientHeight
+    // 恒比 scrollHeight 小约 2px，空输入框会常驻竖向滚动条
+    const border = textarea.offsetHeight - textarea.clientHeight;
+    const natural = textarea.scrollHeight + (border > 0 ? border : 2);
+    textarea.style.height = `${Math.min(INPUT_MAX_HEIGHT, Math.max(INPUT_MIN_HEIGHT, natural))}px`;
+    // 仅内容真的超过最大高度（需要内部滚动）时才显示滚动条
+    textarea.style.overflowY = natural > INPUT_MAX_HEIGHT ? "auto" : "hidden";
   }
   // 输入必须重算按钮态：按钮 disabled 只在 updateButtons 里刷新，而输入框
   // 从空到有字不经过任何 store 通知（曾靠切语言等 emit("ui") 顺带救活）
@@ -682,6 +733,16 @@ export function createComposer({ root, store, api, t }) {
   updateButtons();
   renderStats();
 
+  // 视口跨过窄屏断点时同步占位文案（短/长切换）
+  try {
+    const narrowQuery = window.matchMedia(NARROW_INPUT_QUERY);
+    const onNarrowChange = () => renderTexts();
+    if (typeof narrowQuery.addEventListener === "function") narrowQuery.addEventListener("change", onNarrowChange);
+    else if (typeof narrowQuery.addListener === "function") narrowQuery.addListener(onNarrowChange);
+  } catch {
+    /* 旧环境无 matchMedia */
+  }
+
   /** @param {Set<string>} topics */
   function onStoreChange(topics) {
     if (topics.has("stream") || topics.has("conversations") || topics.has("ui") || topics.has("messages")) {
@@ -691,7 +752,7 @@ export function createComposer({ root, store, api, t }) {
   }
 
   function renderTexts() {
-    const placeholder = t("composer.placeholder", "输入消息，Enter 发送 / Shift+Enter 换行");
+    const placeholder = placeholderText();
     textarea.placeholder = placeholder;
     textarea.setAttribute("aria-label", placeholder);
     attachBtn.setAttribute("aria-label", t("composer.attach", "添加附件"));

@@ -3,26 +3,46 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 主题底色：默认浅色纸面；app.js applyThemeMode 按 themeMode 统一写 data-theme 与 color-scheme -->
+  <meta name="color-scheme" content="light">
   <title>对话 · astrbot_plugin_webui</title>
   <!-- 静态资源一律普通相对路径：宿主经带 token 的 content_path 鉴权
        （skill references/06；不要硬编码内容 URL 或自行拼 asset_token）。
        不引用参考站素材/字体文件（R5）；所有文案运行时经 t() 读取 i18n。 -->
+  <!-- 本地 KaTeX 样式先于 tokens.css 加载，插件样式可覆盖默认外观细节 -->
+  <link rel="stylesheet" href="./vendor/katex/katex.min.css">
   <link rel="stylesheet" href="./css/tokens.css">
   <link rel="stylesheet" href="./css/layout.css">
   <link rel="stylesheet" href="./css/chat.css">
   <link rel="stylesheet" href="./css/components.css">
+  <link rel="stylesheet" href="./css/math.css">
+  <!-- 本地 KaTeX + mhchem：同步经典脚本，保证在 deferred module script 前执行完毕
+       （mhchem 必须在 katex 之后加载才能注册 \ce / \pu 化学宏）。 -->
+  <script src="./vendor/katex/katex.min.js"></script>
+  <script src="./vendor/katex/mhchem.min.js"></script>
 </head>
 <body>
-  <!-- 加载屏（§6.3）：#1e1e1e 底 + 居中 logo + 通长进度条（灰白底轨/青色进度段）
+  <!-- 加载屏（临床纸面）：暖纸底 + 居中 logo + 通长 1px 墨框进度条（墨色填充 + 小橙端点）
        + 左下版本号 + 中下 LOADING - XX%（等宽）+ 右下 astrbot_plugin_webui // vX.Y.Z；
        数据就绪后淡出（app.js 控制）。 -->
   <div id="loading-screen">
     <div class="ls-logo">
-      <img src="./assets/logo.svg" alt="">
+      <!-- 内联 logo（与 assets/logo.svg 同形）：<img> 外链 SVG 是独立文档，页面的
+           @font-face 不会生效，内联后 Barlow Condensed / JetBrains Mono 才能真实渲染 -->
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 64" role="img" aria-label="astrbot_plugin_webui">
+        <polygon points="32,4 56,17.5 56,46.5 32,60 8,46.5 8,17.5" fill="rgba(17,17,17,0.05)" stroke="#111111" stroke-width="2.5"/>
+        <path d="M21 25.5 28.5 32 21 38.5" fill="none" stroke="#111111" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter"/>
+        <rect x="32" y="36.6" width="12" height="3" fill="#111111"/>
+        <rect x="45" y="10" width="6" height="6" fill="#EA6B1F"/>
+        <text x="72" y="38" font-family="'Barlow Condensed', 'Arial Narrow', sans-serif" font-size="28" font-weight="800" letter-spacing="3" fill="#111111">WEBUI</text>
+        <text x="172" y="38" font-family="'JetBrains Mono', Consolas, monospace" font-size="24" letter-spacing="2" fill="#EA6B1F">//</text>
+        <text x="208" y="38" font-family="'Barlow Condensed', 'Arial Narrow', sans-serif" font-size="28" font-weight="800" letter-spacing="3" fill="#111111">CONSOLE</text>
+        <text x="74" y="54" font-family="'JetBrains Mono', Consolas, monospace" font-size="9" letter-spacing="3" fill="#5C5B56">ASTRBOT PLUGIN VIEW</text>
+      </svg>
       <span class="ls-sub">PLUGIN VIEW</span>
     </div>
     <div class="ls-bar"><div class="ls-bar-fill" style="width:0%"></div></div>
-    <div class="ls-status">➤ LOADING - 0% ......</div>
+    <div class="ls-status">LOADING - 0% ......</div>
     <div class="ls-corner ls-left"></div>
     <div class="ls-corner ls-right"></div>
   </div>
@@ -37,9 +57,8 @@
     <main id="chat-column">
       <div id="banner-slot" aria-live="polite"></div>
       <div id="chat-scroll"></div>
-      <button id="jump-bottom" type="button" aria-label="scroll to bottom">
-        <span class="icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v13M6.5 12.5 12 18l5.5-5.5"/></svg></span>
-      </button>
+      <!-- 图标与 aria-label 由 app.js 装配（icons.js arrowDown + t('composer.scrollBottom')） -->
+      <button id="jump-bottom" type="button"></button>
     </main>
     <aside id="right-rail"></aside>
     <footer id="composer"></footer>

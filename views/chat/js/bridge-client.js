@@ -31,7 +31,7 @@
 
 /** 与 metadata.yaml version 保持一致（加载屏/侧栏脚注显示用）。 */
 export const PLUGIN_NAME = "astrbot_plugin_webui";
-export const PLUGIN_VERSION = "0.5.3";
+export const PLUGIN_VERSION = "0.7.0";
 
 const CHANNEL = "astrbot-plugin-page";
 const READY_TIMEOUT = 4000;
@@ -105,16 +105,19 @@ export const safeStorage = {
 const TRANSLATIONS = {
   "zh-CN": {
     "title": "对话",
+    "brand.sub": "ASTRBOT // PLUGIN VIEW",
     "description": "酒馆风对话界面：选择人格、发送消息、查看流式回复。",
     "loading.initial": "连接宿主中",
     "loading.data": "加载数据中",
     "loading.done": "就绪",
+    "loading.version": "版本",
     "conn.ok": "已连接",
     "conn.reconnecting": "重连中",
     "conn.offline": "离线",
     "banner.reconnecting": "与后端的连接中断，正在自动重连…",
     "banner.streamUnavailable": "流式不可用：回复将在生成完成后经历史刷新显示",
     "banner.gone": "生成流已失效（会话已结束或缓冲过期），已停止恢复",
+    "topbar.persona": "PERSONA",
     "persona.label": "PERSONA · 人格",
     "persona.hint": "选择人格将新建一个绑定该人格的会话",
     "persona.empty": "宿主暂未配置人格",
@@ -136,16 +139,19 @@ const TRANSLATIONS = {
     "empty.noConvoTitle": "暂无对话",
     "empty.noConvoHint": "在下方输入框发送消息，即以宿主默认人格开启会话。",
     "empty.emptyConvoHint": "发送第一条消息，开始与「{persona}」的对话。",
+    "empty.watermark": "DIALOGUE",
     "history.loading": "加载更早消息中",
     "history.more": "加载更早消息",
     "history.end": "已到最早消息",
     "msg.roleUser": "USER",
     "msg.roleAssistant": "AI",
+    "msg.segment": "SEG {index}/{total}",
     "msg.thinking": "THINKING · 思考中",
     "msg.reasoning": "THINKING · 思考内容",
     "msg.reasoningDone": "已完成思考",
     "msg.stopped": "已停止",
     "msg.failed": "生成失败",
+    "msg.mathError": "公式解析失败",
     "msg.usage": "TOKENS {out}/{total}",
     "msg.sources": "SOURCES · 参考来源",
     "msg.refMissing": "未找到对应搜索来源",
@@ -158,6 +164,8 @@ const TRANSLATIONS = {
     "tools.done": "DONE · 完成",
     "tools.failed": "FAILED · 失败",
     "composer.placeholder": "输入消息，Enter 发送 / Shift+Enter 换行",
+    "composer.placeholderShort": "输入消息…",
+    "composer.scrollBottom": "滚动到底部",
     "composer.send": "发送",
     "composer.stop": "停止",
     "composer.attach": "添加附件",
@@ -187,6 +195,7 @@ const TRANSLATIONS = {
     "error.streamUnavailable": "流式不可用",
     "error.subscribeGone": "生成流不存在或已过期",
     "error.pollTimeout": "等待回复超时：生成可能仍在进行，稍后刷新查看",
+    "error.segmentsTooLarge": "合并内容过多：最多 50 段，且总长度不超过 100000 字符",
     "error.transportUnavailable": "加载不成功，请刷新后重试",
     "error.refresh": "刷新重试",
     "login.title": "独立端口访问",
@@ -199,11 +208,18 @@ const TRANSLATIONS = {
     "lightbox.download": "下载原图",
     "lightbox.downloadFile": "下载文件",
     "lightbox.previewOnly": "内嵌模式受沙箱限制，仅显示缩略预览",
-    "rail.label": "SESSION",
+    "rail.label": "会话",
+    "theme.toggle": "切换主题",
+    "theme.light": "浅色纸面",
+    "theme.dark": "深色仪器",
+    "theme.auto": "跟随宿主",
     "toast.deleted": "会话已删除",
     "toast.created": "会话已创建",
     "toast.personaSwitched": "已新建人格会话",
     "settings.title": "界面设置",
+    "settings.section.theme": "主题 / Theme",
+    "settings.theme": "主题 / Theme",
+    "settings.themeHint": "浅色纸面为默认主题；深色仪器适配暗光环境；跟随宿主读取宿主当前明暗。",
     "settings.section.avatars": "头像",
     "settings.section.layout": "布局",
     "settings.section.components": "消息组件",
@@ -225,16 +241,19 @@ const TRANSLATIONS = {
   },
   "en-US": {
     "title": "Chat",
+    "brand.sub": "ASTRBOT // PLUGIN VIEW",
     "description": "Tavern-style chat: pick a persona, send messages, watch streaming replies.",
     "loading.initial": "Connecting host",
     "loading.data": "Loading data",
     "loading.done": "Ready",
+    "loading.version": "VERSION",
     "conn.ok": "Online",
     "conn.reconnecting": "Reconnecting",
     "conn.offline": "Offline",
     "banner.reconnecting": "Connection to backend lost, reconnecting…",
     "banner.streamUnavailable": "Streaming unavailable: replies will appear via history refresh after completion",
     "banner.gone": "Generation stream expired (finished or buffer TTL passed); recovery stopped",
+    "topbar.persona": "PERSONA",
     "persona.label": "PERSONA",
     "persona.hint": "Picking a persona opens a new conversation bound to it",
     "persona.empty": "No personas configured on the host",
@@ -256,16 +275,19 @@ const TRANSLATIONS = {
     "empty.noConvoTitle": "No conversations",
     "empty.noConvoHint": "Send a message below to start a chat with the host's default persona.",
     "empty.emptyConvoHint": 'Send the first message to start talking with "{persona}".',
+    "empty.watermark": "DIALOGUE",
     "history.loading": "Loading earlier messages",
     "history.more": "Load earlier messages",
     "history.end": "Beginning of history",
     "msg.roleUser": "USER",
     "msg.roleAssistant": "AI",
+    "msg.segment": "SEG {index}/{total}",
     "msg.thinking": "THINKING",
     "msg.reasoning": "THINKING · REASONING",
     "msg.reasoningDone": "Reasoning complete",
     "msg.stopped": "Stopped",
     "msg.failed": "Generation failed",
+    "msg.mathError": "Formula render failed",
     "msg.usage": "TOKENS {out}/{total}",
     "msg.sources": "SOURCES · Sources",
     "msg.refMissing": "No matching search source",
@@ -278,6 +300,8 @@ const TRANSLATIONS = {
     "tools.done": "DONE",
     "tools.failed": "FAILED",
     "composer.placeholder": "Type a message; Enter to send, Shift+Enter for newline",
+    "composer.placeholderShort": "Type a message…",
+    "composer.scrollBottom": "Scroll to bottom",
     "composer.send": "Send",
     "composer.stop": "Stop",
     "composer.attach": "Add attachments",
@@ -307,6 +331,7 @@ const TRANSLATIONS = {
     "error.streamUnavailable": "Streaming unavailable",
     "error.subscribeGone": "Generation stream not found or expired",
     "error.pollTimeout": "Timed out waiting for the reply; it may still be generating — refresh later",
+    "error.segmentsTooLarge": "Too much merged content: at most 50 segments and 100000 characters in total",
     "error.transportUnavailable": "Failed to load. Please refresh and try again.",
     "error.refresh": "Refresh & retry",
     "login.title": "Standalone access",
@@ -320,10 +345,17 @@ const TRANSLATIONS = {
     "lightbox.downloadFile": "Download file",
     "lightbox.previewOnly": "Embedded mode is sandboxed; only the preview is shown",
     "rail.label": "SESSION",
+    "theme.toggle": "Toggle theme",
+    "theme.light": "Light paper",
+    "theme.dark": "Dark instrument",
+    "theme.auto": "Follow host",
     "toast.deleted": "Conversation deleted",
     "toast.created": "Conversation created",
     "toast.personaSwitched": "New persona conversation created",
     "settings.title": "Interface settings",
+    "settings.section.theme": "Theme",
+    "settings.theme": "Theme",
+    "settings.themeHint": "Light paper is the default; Dark instrument suits low light; Follow host mirrors the host's light/dark state.",
     "settings.section.avatars": "Avatars",
     "settings.section.layout": "Layout",
     "settings.section.components": "Message components",
@@ -1046,6 +1078,21 @@ export async function initTransport() {
 
 /* ── 注入 SDK 包装（bridge 模式） ──────────────────────── */
 
+/**
+ * 宿主上下文 → 最小明暗/语言信号（isDark/locale）。
+ * 仅透传向后兼容的字段：只读 locale 的旧回调仍按原语义工作；
+ * app.js 的 auto 主题模式据此跟随宿主明暗。
+ * @param {any} ctx
+ */
+function pickHostContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return null;
+  /** @type {{isDark?: boolean, locale?: string}} */
+  const out = {};
+  if (typeof ctx.isDark === "boolean") out.isDark = ctx.isDark;
+  if (typeof ctx.locale === "string" && ctx.locale) out.locale = ctx.locale;
+  return out;
+}
+
 function wrapInjectedBridge(inner, healthData) {
   // 约定：内层 t 查不到返回 ""，由外层 makeT 统一回退（本地字典 → 调用点 fallback）
   const t = (key) => {
@@ -1074,10 +1121,28 @@ function wrapInjectedBridge(inner, healthData) {
     onContext: (cb) => {
       if (typeof inner.onContext === "function") {
         try {
-          return inner.onContext(() => cb(null));
+          return inner.onContext((ctx) => {
+            let next = ctx;
+            // 内层回调未带参数时回退读 getContext()
+            if ((!next || typeof next !== "object") && typeof inner.getContext === "function") {
+              try {
+                next = inner.getContext();
+              } catch {
+                next = null;
+              }
+            }
+            cb(pickHostContext(next));
+          });
         } catch {
           return () => {};
         }
+      }
+      // 无事件接口时尽力回放一次当前上下文（含 isDark/locale 才回调）
+      try {
+        const current = typeof inner.getContext === "function" ? pickHostContext(inner.getContext()) : null;
+        if (current && Object.keys(current).length > 0) cb(current);
+      } catch {
+        /* 宿主无上下文信号 */
       }
       return () => {};
     },
@@ -1113,7 +1178,7 @@ function wrapFallbackBridge(client, healthData) {
     needsLogin: false,
     ready: () => client.ready().then(() => undefined),
     getLocale: () => client.getLocale(),
-    onContext: (cb) => client.onContext(() => cb(null)),
+    onContext: (cb) => client.onContext((ctx) => cb(pickHostContext(ctx))),
     apiGet: (endpoint, params) => client.apiGet(endpoint, params),
     apiPost: (endpoint, body) => client.apiPost(endpoint, body),
     // postMessage 协议无进度事件：onProgress 不会被调用（UI 走不确定态）
@@ -1157,7 +1222,7 @@ function wrapStandalone(client, healthData) {
     needsLogin: false,
     ready: () => Promise.resolve(),
     getLocale: () => client.getLocale(),
-    onContext: (cb) => client.onContext(() => cb(null)),
+    onContext: (cb) => client.onContext((ctx) => cb(pickHostContext(ctx))),
     setLocale: (value) => client.setLocale(value),
     login: (password) => client.login(password),
     hasToken: () => client.hasToken(),

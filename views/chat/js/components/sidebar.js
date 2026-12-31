@@ -30,6 +30,8 @@ function shortDate(iso) {
  */
 export function createSidebar({ root, store, t, version }) {
   const inner = el("div", { class: "sidebar-inner" });
+  /** 版本号统一去掉前导 v 再拼，避免 health 已带 v 时出现 vv。 */
+  const versionText = () => `astrbot_plugin_webui // v${String(version ?? "").replace(/^v+/i, "")}`;
 
   /* ── 人格下拉卡片 ────────────────────────────────────── */
   const personaMenu = el("div", { class: "persona-menu", role: "listbox", "aria-label": "persona" });
@@ -185,7 +187,7 @@ export function createSidebar({ root, store, t, version }) {
           collapseDrawerOnMobile(store); // 手机端：选中后收起抽屉看对话
         },
       },
-        el("span", { class: "ci-no", text: `NO.${pad2(index)}` }),
+        el("span", { class: "ci-no", text: pad2(index) }),
         el("span", { class: "ci-main" },
           el("span", { class: "ci-title", text: convo.title || t("convo.untitled", "新会话") }),
           el("span", { class: "ci-meta" },
@@ -210,7 +212,7 @@ export function createSidebar({ root, store, t, version }) {
       newButton,
     ),
     convoList,
-    el("div", { class: "sidebar-foot", text: `astrbot_plugin_webui // v${version}` }),
+    el("div", { class: "sidebar-foot", text: versionText() }),
   );
   root.appendChild(inner);
 
@@ -229,7 +231,7 @@ export function createSidebar({ root, store, t, version }) {
     newButton.setAttribute("title", t("convo.new", "新建会话"));
     root.querySelector(".ch-label")?.replaceChildren(document.createTextNode(t("convo.label", "CONVERSATIONS")));
     root.querySelector(".sidebar-foot")?.replaceChildren(
-      document.createTextNode(`astrbot_plugin_webui // v${version}`),
+      document.createTextNode(versionText()),
     );
     renderPersonaMenu(store.state.personas);
     renderConversations(store.state.conversations, store.state.currentCid);

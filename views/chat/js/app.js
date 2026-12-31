@@ -2,20 +2,22 @@
  * app.js — 装配与启动（M1 ③ / M4 ①②③⑤）。
  *
  * 启动顺序：
- *   加载屏（#1e1e1e 底、通长进度条、左下版本、右下 astrbot_plugin_webui // vX.Y.Z）
+ *   加载屏（暖纸底、1px 墨框通长进度条、左下版本、右下 astrbot_plugin_webui // vX.Y.Z）
  *   → initTransport（bridge 探测 / postMessage 兜底 / standalone；全部失败 →
  *     加载屏错误态「加载不成功，请刷新后重试」，v0.5.0 条目5 移除 mock 演示）
  *   → standalone 401 时登录卡（页内自绘，POST /api/login）
  *   → personas/conversations/history 装载（进度条推进）→ 加载屏淡出（数据就绪后）
  *   → 心跳（30s + visibilitychange）驱动断线重连横幅 + 主动消息 watch 自愈。
  *
- * 顶栏：Logo+插件名（左）、当前人格名+青色下划线（中）、连接状态/语言/侧栏折叠（右）。
- * 右轨：大号青色会话编号 01 / ∞ + 半调网点装饰（§6.2）。
+ * 顶栏：Logo+插件名（左）、当前人格方框芯片（中）、连接状态/语言/主题/设置/侧栏折叠（右）。
+ * 右轨：墨色会话序号 + 真实会话总数 + 小橙方块。
+ * 主题：初始 / 切换 / 设置面板改动（store "ui" topic）均经 applyThemeMode 统一落 data-theme。
  */
 
 import { PLUGIN_NAME, PLUGIN_VERSION, initTransport, lookupLocaleText } from "./bridge-client.js";
 import { createApi } from "./api.js";
 import { createStore } from "./store.js";
+import { normalizeThemeMode } from "./theme.js";
 import { createSidebar } from "./components/sidebar.js";
 import { createMessageFlow } from "./components/message.js";
 import { createComposer } from "./components/composer.js";
@@ -30,6 +32,16 @@ function byId(id) {
 /** 手机端竖屏/窄视口（侧栏改抽屉模式）。 */
 function isNarrowViewport() {
   return window.matchMedia("(max-width: 900px)").matches;
+}
+
+/** 去掉版本号前导 v（health 的 version 可能已带 v；统一拼成 vX.Y.Z，永不出现 vv）。 */
+function stripLeadingV(value) {
+  return String(value ?? "").replace(/^v+/i, "");
+}
+
+/** @param {string} version */
+function formatVersion(version) {
+  return `v${stripLeadingV(version)}`;
 }
 
 async function boot() {
@@ -53,10 +65,15 @@ async function boot() {
 
   function setProgress(pct, labelKey) {
     if (barFill) barFill.style.width = `${pct}%`;
-    if (statusNode) statusNode.textContent = `➤ ${t(labelKey, "LOADING")} - ${pct}% ......`;
+    if (statusNode) statusNode.textContent = `${t(labelKey, "LOADING")} - ${pct}% ......`;
   }
-  if (rightCorner) rightCorner.textContent = `${PLUGIN_NAME} // v${PLUGIN_VERSION}`;
-  if (leftCorner) leftCorner.textContent = `VERSION v${PLUGIN_VERSION}`;
+  let displayVersion = PLUGIN_VERSION;
+  function renderVersionCorners() {
+    const version = formatVersion(displayVersion);
+    if (rightCorner) rightCorner.textContent = `${PLUGIN_NAME} // ${version}`;
+    if (leftCorner) leftCorner.textContent = `${t("loading.version", "VERSION")} ${version}`;
+  }
+  renderVersionCorners();
   setProgress(4, "loading.initial");
 
   /* ── 传输层 ─────────────────────────────────────────── */
@@ -65,6 +82,8 @@ async function boot() {
   // 错误态（v0.5.0 条目5：不再有 mock 假数据兜底）
   const transport = await initTransport();
   t = transport.t;
+  displayVersion = transport.version || PLUGIN_VERSION;
+  renderVersionCorners();
   setProgress(22, "loading.initial");
 
   const api = createApi(transport);
@@ -72,22 +91,82 @@ async function boot() {
   // 手机端竖屏默认收起侧栏（抽屉模式；W3）：点右上按钮展开为浮层
   if (isNarrowViewport()) store.state.sidebarCollapsed = true;
 
+  /* ── 主题（light 默认 / dark 仪器 / auto 跟随宿主） ──── */
+
+  const docRoot = document.documentElement;
+  // 宿主首屏注入的 data-theme（仅作 auto 信号；之后统一由 applyThemeMode 写入，避免自写自读循环）
+  const initialHostTheme = docRoot.dataset.theme === "dark" || docRoot.dataset.theme === "light"
+    ? docRoot.dataset.theme
+    : "";
+  /** @type {{isDark?: boolean}} 最近一次宿主上下文信号（bridge onContext） */
+  const hostContext = {};
+  try {
+    const rawCtx = transport.raw?.getContext?.();
+    if (rawCtx && typeof rawCtx.isDark === "boolean") hostContext.isDark = rawCtx.isDark;
+  } catch {
+    /* 宿主无上下文信号 */
+  }
+  let resolvedTheme = "light";
+  /** @type {HTMLButtonElement | null} */
+  let themeBtn = null;
+
+  function themeFromUrl() {
+    try {
+      const value = new URLSearchParams(window.location.search).get("theme");
+      return value === "dark" || value === "light" ? value : "";
+    } catch {
+      return "";
+    }
+  }
+
+  /** auto：URL ?theme= > 宿主 onContext isDark > 首屏 data-theme > 系统偏好。 */
+  function resolveAutoTheme() {
+    const fromUrl = themeFromUrl();
+    if (fromUrl) return fromUrl;
+    if (typeof hostContext.isDark === "boolean") return hostContext.isDark ? "dark" : "light";
+    if (initialHostTheme) return initialHostTheme;
+    try {
+      return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  }
+
+  function syncThemeButton() {
+    if (!themeBtn) return;
+    const label = t("theme.toggle", "切换主题");
+    themeBtn.setAttribute("aria-label", label);
+    themeBtn.setAttribute("title", label);
+    themeBtn.replaceChildren(icon(resolvedTheme === "dark" ? "sun" : "moon", { size: 15 }));
+  }
+
+  function applyThemeMode() {
+    const mode = normalizeThemeMode(store.state.uiSettings?.themeMode);
+    resolvedTheme = mode === "auto" ? resolveAutoTheme() : mode;
+    docRoot.dataset.theme = resolvedTheme;
+    docRoot.style.colorScheme = resolvedTheme;
+    syncThemeButton();
+  }
+
+  // 尽早应用一次本地缓存主题（避免首屏先深后浅闪屏）
+  applyThemeMode();
+
   /* ── 顶栏 ───────────────────────────────────────────── */
 
   const brandName = el("span", { class: "brand-name" });
-  const brandSub = el("span", { class: "brand-sub", text: "ASTRBOT // PLUGIN VIEW" });
+  const brandSub = el("span", { class: "brand-sub", text: t("brand.sub", "ASTRBOT // PLUGIN VIEW") });
   const brand = el("div", { class: "brand" },
     (() => {
-      const img = el("img", { src: "./assets/logo-mark.svg", alt: "", style: { width: "26px", height: "26px" } });
+      const img = el("img", { src: "./assets/logo-mark.svg", alt: "", style: { width: "28px", height: "28px" } });
       return img;
     })(),
-    el("div", { style: { display: "flex", flexDirection: "column", lineHeight: "1.15" } },
+    el("div", { style: { display: "flex", flexDirection: "column", lineHeight: "1.1" } },
       brandName,
       brandSub,
     ),
   );
 
-  const piLabel = el("span", { class: "pi-label", text: "PERSONA" });
+  const piLabel = el("span", { class: "pi-label", text: t("topbar.persona", "PERSONA") });
   const piName = el("span", { class: "pi-name", text: "—" });
   const personaIndicator = el("div", { id: "persona-indicator" }, piLabel, piName);
 
@@ -114,6 +193,19 @@ async function boot() {
     onclick: () => openSettingsPanel({ store, t }),
   }, icon("settings", { size: 15 }));
 
+  themeBtn = el("button", {
+    class: "icon-btn theme-btn",
+    type: "button",
+    "aria-label": t("theme.toggle", "切换主题"),
+    title: t("theme.toggle", "切换主题"),
+    onclick: () => {
+      // 若当前为 auto，则按当前解析结果切到相反的固定主题
+      const next = resolvedTheme === "dark" ? "light" : "dark";
+      store.updateUiSettings({ themeMode: next });
+      applyThemeMode();
+    },
+  }, icon(resolvedTheme === "dark" ? "sun" : "moon", { size: 15 }));
+
   const sidebarToggle = el("button", {
     class: "icon-btn",
     type: "button",
@@ -126,8 +218,9 @@ async function boot() {
     brand,
     personaIndicator,
     el("div", { class: "topbar-spacer" }),
-    el("div", { class: "topbar-actions" }, connChip, localeBtn, settingsBtn, sidebarToggle),
+    el("div", { class: "topbar-actions" }, connChip, localeBtn, themeBtn, settingsBtn, sidebarToggle),
   );
+  syncThemeButton();
 
   // 手机端抽屉 backdrop（W3）：点击空白收起抽屉
   byId("sidebar-backdrop")?.addEventListener("click", () => store.setSidebarCollapsed(true));
@@ -135,10 +228,10 @@ async function boot() {
   /* ── 右轨 ───────────────────────────────────────────── */
 
   const railNum = el("div", { class: "rail-num", text: "00" });
-  const railTotal = el("div", { class: "rail-total", text: "/ ∞" });
-  const railLabel = el("div", { class: "rail-label", text: "SESSION" });
+  const railTotal = el("div", { class: "rail-total", text: "/ 00" });
+  const railLabel = el("div", { class: "rail-label", text: t("rail.label", "SESSION") });
   rightRail.append(
-    el("div", { class: "rail-deco halftone halftone-fade" }),
+    el("div", { class: "rail-deco" }),
     el("div", { class: "rail-content" }, railNum, railTotal, railLabel),
   );
 
@@ -146,7 +239,11 @@ async function boot() {
 
   const sidebar = createSidebar({ root: sidebarRoot, store, t, version: transport.version });
   const jumpChip = byId("jump-bottom");
-  jumpChip?.addEventListener("click", () => messageFlow.scrollToBottom());
+  if (jumpChip) {
+    // 图标统一走 icons.js（index.html 只保留空按钮壳）；文案在 renderTexts 里经 t() 同步
+    jumpChip.replaceChildren(icon("arrowDown", { size: 16 }));
+    jumpChip.addEventListener("click", () => messageFlow.scrollToBottom());
+  }
   const messageFlow = createMessageFlow({
     scrollEl: chatScroll,
     store,
@@ -163,6 +260,7 @@ async function boot() {
     sidebar.onStoreChange(topics);
     messageFlow.onStoreChange(topics);
     composer.onStoreChange(topics);
+    if (topics.has("ui")) applyThemeMode();
     renderChrome(topics);
   });
 
@@ -207,16 +305,17 @@ async function boot() {
         ? t("conn.offline", "离线")
         : t("conn.ok", "已连接");
 
-    // 当前人格名 + 青色下划线
+    // 当前人格名（方框芯片内，人格名后带小橙方点）
     const convo = store.conversationOf(store.state.currentCid);
     const personaName = store.personaOf(convo?.persona_id)?.name
       ?? store.state.personas.find((p) => p.is_default)?.name
       ?? "—";
     piName.textContent = personaName;
 
-    // 右轨编号：当前会话在列表中的序号（01 起）
+    // 右轨编号：当前会话在列表中的序号（01 起）；总数随 conversations 实时更新
     const index = store.state.conversations.findIndex((item) => item.cid === store.state.currentCid);
     railNum.textContent = index >= 0 ? String(index + 1).padStart(2, "0") : "00";
+    railTotal.textContent = `/ ${String(store.state.conversations.length).padStart(2, "0")}`;
 
     // 横幅组（重建轻量，频率低）
     bannerSlot.replaceChildren();
@@ -261,7 +360,9 @@ async function boot() {
 
   function renderTexts() {
     brandName.textContent = t("title", "对话");
-    piLabel.textContent = "PERSONA";
+    brandSub.textContent = t("brand.sub", "ASTRBOT // PLUGIN VIEW");
+    piLabel.textContent = t("topbar.persona", "PERSONA");
+    railLabel.textContent = t("rail.label", "SESSION");
     connText.textContent = store.state.conn === "reconnecting"
       ? t("conn.reconnecting", "重连中")
       : store.state.conn === "offline"
@@ -270,10 +371,17 @@ async function boot() {
     document.title = `${t("title", "对话")} · astrbot_plugin_webui`;
     settingsBtn.setAttribute("aria-label", t("settings.title", "界面设置"));
     settingsBtn.setAttribute("title", t("settings.title", "界面设置"));
+    if (jumpChip) {
+      const jumpLabel = t("composer.scrollBottom", "滚动到底部");
+      jumpChip.setAttribute("aria-label", jumpLabel);
+      jumpChip.setAttribute("title", jumpLabel);
+    }
+    renderVersionCorners();
     sidebar.renderTexts();
     composer.renderTexts();
     messageFlow.renderAll();
     renderChrome();
+    syncThemeButton();
   }
 
   /* ── standalone 登录卡（401 时；页内自绘） ──────────── */
@@ -320,7 +428,7 @@ async function boot() {
       ),
       el("div", { class: "lc-hint", text: t("login.hint", "已配置访问授权码") }),
       form,
-      el("div", { class: "lc-foot", text: `${PLUGIN_NAME} // v${transport.version}` }),
+      el("div", { class: "lc-foot", text: `${PLUGIN_NAME} // ${formatVersion(transport.version)}` }),
     );
     const overlay = el("div", { class: "overlay-root overlay-deep", role: "dialog", "aria-modal": "true" }, card);
     document.body.appendChild(overlay);
@@ -336,6 +444,8 @@ async function boot() {
     } catch (error) {
       toast(error?.message || t("error.loadFailed", "加载失败"), "error");
     }
+    // 远端 uiSettings 合并后再次应用主题（本地缓存与远端可能不同）
+    applyThemeMode();
     setProgress(100, "loading.done");
     // 数据就绪 → 加载屏淡出（M4 ①：纯 CSS transition）
     window.setTimeout(() => {
@@ -370,12 +480,25 @@ async function boot() {
     }
   });
 
-  /* ── 语言/上下文变化（bridge onContext；语言切换重渲染） ── */
+  /* ── 语言/上下文变化（bridge onContext；语言切换重渲染 + 宿主明暗信号） ── */
 
-  transport.onContext(() => {
+  transport.onContext((ctx) => {
+    if (ctx && typeof ctx === "object") {
+      if (typeof ctx.isDark === "boolean") hostContext.isDark = ctx.isDark;
+    }
     store.setLocale(transport.getLocale());
     renderTexts();
+    applyThemeMode();
   });
+
+  // 系统明暗变化仅在 auto 模式下跟随（其余模式保持用户选择）
+  try {
+    window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", () => {
+      if (normalizeThemeMode(store.state.uiSettings?.themeMode) === "auto") applyThemeMode();
+    });
+  } catch {
+    /* 旧环境无 matchMedia 事件 */
+  }
 }
 
 boot().catch((error) => {
@@ -395,7 +518,8 @@ function renderBootFailure() {
   if (!screen) return;
   const statusNode = screen.querySelector(".ls-status");
   if (statusNode) {
-    statusNode.textContent = `✕ ${lookupLocaleText("error.transportUnavailable", "加载不成功，请刷新后重试")}`;
+    statusNode.classList.add("is-error");
+    statusNode.textContent = lookupLocaleText("error.transportUnavailable", "加载不成功，请刷新后重试");
   }
   screen.appendChild(el("div", { class: "ls-retry" },
     el("button", {

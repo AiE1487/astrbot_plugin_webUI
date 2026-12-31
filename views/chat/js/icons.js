@@ -50,12 +50,15 @@ function appendChildren(node, children) {
 
 /* ── 图标工厂（静态受信字符串；stroke 用 currentColor 着色） ── */
 
-const STROKE_ATTRS = `fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`;
+const STROKE_ATTRS = `fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"`;
 
 /** @type {Record<string, string>} 图标名 → SVG 内部标记（viewBox 0 0 24 24） */
 const ICON_PATHS = {
   send: `<path d="M3 11.5 21 3l-8.5 18-2.3-7.2L3 11.5Z" fill="currentColor" stroke="none"/>`,
-  stop: `<rect x="6.5" y="6.5" width="11" height="11" rx="1.5" fill="currentColor" stroke="none"/>`,
+  stop: `<rect x="6.5" y="6.5" width="11" height="11" fill="currentColor" stroke="none"/>`,
+  // 主题切换：方芯太阳（直射线）/ 月牙（极简几何线条，无环状图形）
+  sun: `<rect ${STROKE_ATTRS} x="8" y="8" width="8" height="8"/><path ${STROKE_ATTRS} d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>`,
+  moon: `<path ${STROKE_ATTRS} d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/>`,
   plus: `<path ${STROKE_ATTRS} d="M12 5v14M5 12h14"/>`,
   // merge（T1 合并按钮）：上下两支箭头向中线聚拢（手写 path，24 viewBox）
   merge: `<path ${STROKE_ATTRS} d="M12 3.5v5M9.5 6 12 8.5 14.5 6M12 20.5v-5M9.5 18 12 15.5 14.5 18"/>`,

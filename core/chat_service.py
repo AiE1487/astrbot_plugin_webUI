@@ -30,7 +30,7 @@ import uuid
 from astrbot.api import logger
 from astrbot.api.star import Star
 
-from . import conversation_service, pipeline_bridge, sse
+from . import conversation_service, pipeline_bridge, sse, user_segments
 
 BUFFER_TTL_SECONDS = 300.0  # 缓冲保留 >=5 分钟（契约 §SSE）
 
@@ -172,6 +172,7 @@ async def start_generation(
     text: str,
     media_parts: list[dict] | None = None,
     attachment_metas: list[dict] | None = None,
+    segments: list[str] | None = None,
 ) -> str:
     """创建并登记一次流式生成任务（POST send 的实现体）。
 
@@ -182,17 +183,28 @@ async def start_generation(
         media_parts: 媒体 parts（routes 按附件索引解析，含 attachment_id/path）。
         attachment_metas: 契约附件元数据（保留参数位，历史 attachments 反查
             经插件索引进行，不再单独落库）。
+        segments: 用户侧输入分段（v0.6.1，路由层已校验）；防御性再规范化，
+            有效 >=2 段时以 ``"\\n".join(segments)`` 为权威正文并向下透传。
 
     Returns:
         gen_id（uuid4 hex）。
 
     Raises:
         SendRejected: 会话不存在（-> 404）/ session_busy（-> 409）/
-            concurrency_limit（-> 409）。
+            concurrency_limit（-> 409）/ 非法 segments（-> 400 invalid_segments）。
     """
     _sweep_expired()
     context = plugin.context
     data_dir = plugin.data_dir()
+
+    # 防御性规范化（纯同步，无 await）：非法/不足 2 段不写 segments 元数据；
+    # 有效多段时正文以单换行 join 为唯一权威，与 segments 永不漂移
+    try:
+        effective_segments = user_segments.effective_user_segments(segments)
+    except user_segments.InvalidSegmentsError as exc:
+        raise SendRejected(400, "invalid_segments", str(exc)) from exc
+    if effective_segments is not None:
+        text = user_segments.canonical_segment_text(effective_segments)
 
     # —— 同步段：检查与占位登记之间**无任何 await**，对事件循环原子（TOCTOU 修复）。
     # 并发 send 到达时第二条必然看到第一条的占位条目；会话存在性等需要 await 的
@@ -228,7 +240,10 @@ async def start_generation(
             logger.warning(f"[webui] 自动改题失败（不阻断发送）cid={cid}: {exc}")
 
         entry["task"] = asyncio.create_task(
-            _run_generation(plugin, entry, cid, text, media_parts or [], data_dir)
+            _run_generation(
+                plugin, entry, cid, text, media_parts or [], data_dir,
+                segments=effective_segments,
+            )
         )
     except BaseException:
         # 校验失败/取消：摘除占位条目（task 尚未创建，无事件无订阅者）
@@ -246,11 +261,13 @@ async def _run_generation(
     text: str,
     media_parts: list[dict],
     data_dir,
+    segments: list[str] | None = None,
 ) -> None:
     """生成任务体：拼 parts -> webchat 注入 -> 排水翻译 -> 终态。
 
     部分回复/异常历史由宿主 runner 与 pipeline_bridge.save_bot_history 负责，
-    本函数只管任务生命周期与 SSE 终态。
+    本函数只管任务生命周期与 SSE 终态。``segments`` 为用户侧分段元数据
+    （仅写入平台展示历史；LLM prompt 只含单换行合并正文）。
     """
     gen_id = entry["gen_id"]
     emit = _make_emit(entry)
@@ -263,7 +280,7 @@ async def _run_generation(
         parts.extend(part for part in media_parts if isinstance(part, dict))
 
         injection = await pipeline_bridge.inject_user_message(
-            plugin.context, cid, parts, gen_id
+            plugin.context, cid, parts, gen_id, segments=segments
         )
         await pipeline_bridge.consume_generation(
             plugin.context,

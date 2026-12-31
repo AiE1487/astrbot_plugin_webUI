@@ -1,19 +1,22 @@
 name: astrbot_plugin_webui
-display_name: 酒馆风对话 WebUI
-short_desc: 类 SillyTavern 风格的 AstrBot 对话 WebUI，双入口、流式回复、人格选择。
-desc: 在 AstrBot WebUI 中提供类 SillyTavern（酒馆）风格的对话视图 —— 人格选择、流式回复、
-  思考与工具调用展示、附件对话、其他插件的主动回复实时上屏；Dashboard 内嵌视图与独立
-  端口页双入口，单用户共享会话池。插件只做前端与传输，对话全托管宿主管道（webchat 队列
-  注入 + back_queue 消费），工具调用、记忆、RAG 等管道插件照常生效。
-version: v0.6.0
+display_name: 临床纸面风对话 WebUI
+short_desc: 临床瑞士纸面风格的 AstrBot 对话 WebUI：双入口、流式回复、本地 LaTeX 公式渲染、用户分段发送。
+desc: 在 AstrBot WebUI 中提供临床瑞士纸面风格的对话视图 —— 人格选择、流式回复、思考与工具
+  调用展示、本地离线 LaTeX 公式渲染（KaTeX + mhchem，无需联网）、用户侧分段发送、附件对话、
+  其他插件的主动回复实时上屏；界面支持浅色纸面默认 / 深色 / 跟随宿主三态主题；Dashboard
+  内嵌视图与独立端口页双入口，单用户共享会话池。插件只做前端与传输，对话全托管宿主管道
+  （webchat 队列注入 + back_queue 消费），工具调用、记忆、RAG 等管道插件照常生效。
+version: 'v0.7.0'
 author: AiE1487
 repo: https://github.com/AiE1487/astrbot_plugin_webUI
 category: ai_context
 tags:
   - webui
   - chat
-  - sillytavern
-  - 酒馆
+  - katex
+  - latex
+  - markdown
+  - streaming
 links:
   issues: https://github.com/AiE1487/astrbot_plugin_webUI/issues
 astrbot_version: ">=4.30,<5"

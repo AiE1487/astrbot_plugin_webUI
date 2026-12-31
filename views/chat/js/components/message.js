@@ -17,7 +17,8 @@
  *   用户用自定义头像/图标；时间戳与 TOKENS 用量可经设置面板开关；
  * - 段合并行拆分（v0.6.0）：消息带 segments 元数据（≥2 段）时拆为 N 个段气泡
  *   （一段一条，id = m_<行id>:<index>，整轮修饰挂末段），与 live 终态段气泡
- *   精确衔接；
+ *   精确衔接；v0.6.1 起 user 消息（合并发送的多段输入）同样按显式 segments
+ *   拆泡（绝不按换行反推），只拆显式数组、queued 预览卡不受影响；
  * - 无会话空态仅提示「暂无对话」（默认人格自动建会话，无需选人格组件）；
  * - 历史分页向上 prepend（页+1），滚动位置保持。
  */
@@ -40,17 +41,29 @@ function hhmm(iso) {
  * @param {string} text
  * @param {HTMLElement} [cursor] 光标（display:none 时不放置）
  * @param {{refs: Map<string, {url?: string, title?: string, snippet?: string}>, missingHint: string}|null} [refCtx] 引用徽章上下文（助手消息传，用户消息缺省）
+ * @param {string} [mathErrorHint] 公式解析失败降级节点 title 提示（i18n）
  */
-function applyMarkdown(host, text, cursor, refCtx = null) {
+function applyMarkdown(host, text, cursor, refCtx = null, mathErrorHint = undefined) {
   host.replaceChildren();
   if (!text) {
     host.style.display = "none"; // 兜底（CSS :empty 同效果）
     return;
   }
   host.style.display = "";
-  host.appendChild(renderMarkdown(text, refCtx ? { refs: refCtx.refs, missingHint: refCtx.missingHint } : undefined));
+  /** @type {any} */
+  const options = {};
+  if (refCtx) {
+    options.refs = refCtx.refs;
+    options.missingHint = refCtx.missingHint;
+  }
+  if (mathErrorHint !== undefined) options.mathErrorHint = mathErrorHint;
+  host.appendChild(renderMarkdown(text, options));
+  // 渲染后放置光标：placeCursorAtEnd 不深入 .math-block/.katex，段落末尾为行内
+  // 公式时光标挂在公式节点之后（公式内部无光标节点）；纯空白文本无块级产出
+  // 时 firstElementChild 为空，跳过放置（光标保持隐藏）
   if (cursor && cursor.style.display !== "none") {
-    placeCursorAtEnd(/** @type {HTMLElement} */ (host.firstElementChild), cursor);
+    const content = /** @type {HTMLElement|null} */ (host.firstElementChild);
+    if (content) placeCursorAtEnd(content, cursor);
   }
 }
 
@@ -385,32 +398,29 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     const main = el("div", { class: "msg-main" });
     wrap.appendChild(main);
 
-    // meta 行：角色标签（AI → 人格名）+ 可开关的时间戳 + 队列徽标（T1f）
+    // ── 统一 meta 行：角色印章 + 段序/时间 + 待合并徽标与移除钮（两种角色同位置） ──
     const metaChildren = [
-      el("span", { text: isUser ? userLabel() : assistantLabel() }),
+      el("span", { class: "msg-role-tag", text: isUser ? userLabel() : assistantLabel() }),
     ];
+    const metaSubParts = [];
+    if (Number.isInteger(msg.segmentIndex) && Number.isInteger(msg.segmentTotal) && msg.segmentTotal >= 2) {
+      metaSubParts.push(t("msg.segment", "SEG {index}/{total}")
+        .replace("{index}", String(msg.segmentIndex).padStart(2, "0"))
+        .replace("{total}", String(msg.segmentTotal).padStart(2, "0")));
+    }
     if (settings.showTimestamps !== false && hhmm(msg.ts)) {
-      metaChildren.push(el("span", { text: hhmm(msg.ts) }));
+      metaSubParts.push(hhmm(msg.ts));
+    }
+    if (metaSubParts.length > 0) {
+      metaChildren.push(el("span", { class: "msg-meta-sub", text: metaSubParts.join(" · ") }));
     }
     if (msg.queued) {
       metaChildren.push(el("span", { class: "msg-queued-badge", text: t("composer.queuedBadge", "待合并") }));
-    }
-    main.appendChild(el("div", { class: "msg-meta" }, metaChildren));
-
-    if (isUser) {
-      if (msg.text) {
-        const bubble = el("div", { class: "msg-bubble" });
-        bubble.appendChild(renderMarkdown(msg.text));
-        main.appendChild(bubble);
-      }
-      if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
-        main.appendChild(el("div", { class: "msg-attachments" }, ...msg.attachments.map(buildAttachment)));
-      }
-      // 队列消息（T1f）：气泡后挂移除按钮；removeQueued 后 store emit("messages")
+      // 队列消息（T1f）：移除钮固定在 meta 行右缘；removeQueued 后 store emit("messages")
       // 触发整体重渲染，队列索引无需本地修正（索引非法时不渲染按钮，防误删）
       const queuedIndex = Number(msg.queuedIndex);
-      if (msg.queued && Number.isInteger(queuedIndex)) {
-        main.appendChild(el("button", {
+      if (Number.isInteger(queuedIndex)) {
+        metaChildren.push(el("button", {
           class: "queued-remove",
           type: "button",
           title: t("composer.queuedRemove", "移除"),
@@ -418,141 +428,146 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
           onclick: () => store.removeQueued?.(currentCid, queuedIndex),
         }, icon("close", { size: 10 })));
       }
-      return wrap;
     }
+    main.appendChild(el("div", { class: "msg-meta" }, metaChildren));
 
-    // ── AI 卡片 ──
-    const card = el("div", { class: "msg-card" });
-    main.appendChild(card);
-    const streaming = Boolean(msg.streaming) || Boolean(msg.pendingPoll);
-
-    // 思考区（流式占位始终渲染：空内容时隐藏，便于增量 patch）
-    let reasoningBody = /** @type {HTMLElement | null} */ (null);
-    if (msg.reasoning || msg.reasoningActive || msg.streaming) {
-      const reasoningParts = buildReasoning(msg);
-      card.appendChild(reasoningParts.block);
-      reasoningBody = reasoningParts.body;
-    }
+    // ── 统一 surface（用户保留 .msg-bubble，助手保留 .msg-card；几何与宽度完全一致） ──
+    const surface = el("div", { class: `msg-surface ${isUser ? "msg-bubble" : "msg-card"}` });
+    main.appendChild(surface);
 
     // 搜索引用上下文（C1）：助手消息恒传映射（含空映射——模型引用但工具结果
     // 缺失/已裁剪时徽章降级灰色样式，原文不再透出）；用户消息不传保留原文
-    const refCtx = {
+    const refCtx = isUser ? null : {
       refs: collectSearchSources(msg.tools),
       missingHint: t("msg.refMissing", "未找到对应搜索来源"),
     };
 
-    // 正文（markdown 渲染；流式增量只改这个容器）
+    // 思考区（仅助手；流式占位始终渲染：空内容时隐藏，便于增量 patch）
+    let reasoningBody = /** @type {HTMLElement | null} */ (null);
+    if (!isUser && (msg.reasoning || msg.reasoningActive || msg.streaming)) {
+      const reasoningParts = buildReasoning(msg);
+      surface.appendChild(reasoningParts.block);
+      reasoningBody = reasoningParts.body;
+    }
+
+    // 正文（两种角色同一 .msg-text 宿主 + 全局 .md-content 规则；流式增量只改这个容器）
     const textCursor = el("span", {
       class: "breathe-cursor",
       style: { display: msg.textActive ? "" : "none" },
     });
     const mdHost = el("div", { class: "msg-text" }, textCursor);
-    applyMarkdown(mdHost, msg.text ?? "", textCursor, refCtx);
-    if (msg.text || msg.streaming || msg.pendingPoll) {
-      card.appendChild(mdHost);
-    }
+    applyMarkdown(
+      mdHost,
+      msg.text ?? "",
+      textCursor,
+      refCtx,
+      t("msg.mathError", "公式解析失败"),
+    );
+    const hasText = isUser ? Boolean(msg.text) : Boolean(msg.text || msg.streaming || msg.pendingPoll);
+    if (hasText) surface.appendChild(mdHost);
 
-    // 来源 chips 脚注（C1）：正文引用过的搜索来源；流式占位恒挂载（空时隐藏），
-    // patchStreaming 随 100ms 合帧增量重建
-    const sourcesHolder = el("div", { class: "msg-sources-holder" });
-    syncSourcesFooter(sourcesHolder, String(msg.id), msg.text ?? "", refCtx.refs);
-    if (sourcesHolder.style.display !== "none" || msg.streaming) {
-      card.appendChild(sourcesHolder);
-    }
-
-    // 附件（v1.1：助手消息 attachments[] 与用户消息同构，渲染路径角色无关，
-    // 复用同一 buildAttachment / .msg-attachments 样式，容器内左对齐见 CSS；
-    // T2f：流式占位容器常驻，media 事件经 patchStreaming 按 file_id 增量 append）
+    // 附件（v1.1：两种角色同构，统一置于 surface 内同一位置；左对齐见 CSS；
+    // T2f：助手流式占位容器常驻，media 事件经 patchStreaming 按 file_id 增量 append）
     const attachmentsHolder = el("div", { class: "msg-attachments" });
     const attachmentIds = new Set();
     const initialAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
     for (const meta of initialAttachments) {
-      // 初始渲染同样按 file_id 去重（首个出现者渲染），与 patchStreaming 的
-      // attachmentIds 增量去重同层一致：renderAll 重建/终态消息含重复时不显示重复卡
+      // 初始渲染同样按 file_id 去重（首个出现者渲染），与 patchStreaming 增量去重同层一致
       const key = String(meta?.file_id ?? "");
       if (key && attachmentIds.has(key)) continue;
       if (key) attachmentIds.add(key);
       attachmentsHolder.appendChild(buildAttachment(meta));
     }
     if (initialAttachments.length > 0) {
-      card.appendChild(attachmentsHolder);
-    } else if (msg.streaming) {
+      surface.appendChild(attachmentsHolder);
+    } else if (!isUser && msg.streaming) {
       attachmentsHolder.style.display = "none"; // 无附件隐藏，media 增量到达时切回
-      card.appendChild(attachmentsHolder);
+      surface.appendChild(attachmentsHolder);
     }
 
-    // 工具调用组（v0.5.0 条目2 组级折叠）：整条消息的 N 次调用收进一个折叠组，
-    // 组头「TOOL_CALLS · 工具调用 · N」；折叠时不再逐条罗列，展开后内部仍是各
-    // 工具面板（详情各自可折叠，phase 感知逻辑不变）。开合规则与思考区一致：
-    // 终态/历史默认整组折叠，流式默认展开看执行过程，手动开合经
-    // toolGroupToggled 跨重建尊重。流式占位**恒挂载**组根（无工具时整组隐藏）
-    // ——tool_call 事件只 bump "stream"（store.js），patchStreaming 是唯一增量
-    // 路径；若沿用「仅有 tools 时才 append」的旧结构，首个工具会 append 进
-    // 游离节点、直到下次全量重建才可见（预存在问题，此处顺带修复）。
+    // 来源 chips 脚注（C1）：正文引用过的搜索来源；流式占位恒挂载（空时隐藏），
+    // patchStreaming 随 100ms 合帧增量重建（容器先建、挂载排在工具组之后）
+    const sourcesHolder = el("div", { class: "msg-sources-holder" });
+    if (!isUser) {
+      syncSourcesFooter(sourcesHolder, String(msg.id), msg.text ?? "", refCtx.refs);
+    }
+
+    // 工具调用组（v0.5.0 条目2 组级折叠；仅助手。整条消息的 N 次调用收进一个
+    // 折叠组，流式占位恒挂载组根（无工具时整组隐藏），tool_call 事件只 bump
+    // "stream"，patchStreaming 是唯一增量路径）
     /** @type {Map<string, {update: Function}>} */
     const panels = new Map();
-    const isLive = Boolean(msg.streaming);
-    const hasTools = Array.isArray(msg.tools) && msg.tools.length > 0;
     let toolGroup = null;
-    if (isLive || hasTools) {
-      const groupOpen = toolGroupToggled.has(String(msg.id))
-        ? /** @type {boolean} */ (toolGroupToggled.get(String(msg.id)))
-        : isLive;
-      toolGroup = createToolGroup(t, {
-        count: hasTools ? msg.tools.length : 0,
-        open: groupOpen,
-        onToggle: (open) => toolGroupToggled.set(String(msg.id), open),
-      });
-      if (hasTools) {
-        for (const tool of msg.tools) {
-          const panel = createToolPanel(t, { live: isLive });
-          panel.update(tool);
-          panels.set(String(tool.id), panel);
-          toolGroup.appendPanel(panel.root);
+    if (!isUser) {
+      const isLive = Boolean(msg.streaming);
+      const hasTools = Array.isArray(msg.tools) && msg.tools.length > 0;
+      if (isLive || hasTools) {
+        const groupOpen = toolGroupToggled.has(String(msg.id))
+          ? /** @type {boolean} */ (toolGroupToggled.get(String(msg.id)))
+          : isLive;
+        toolGroup = createToolGroup(t, {
+          count: hasTools ? msg.tools.length : 0,
+          open: groupOpen,
+          onToggle: (open) => toolGroupToggled.set(String(msg.id), open),
+        });
+        if (hasTools) {
+          for (const tool of msg.tools) {
+            const panel = createToolPanel(t, { live: isLive });
+            panel.update(tool);
+            panels.set(String(tool.id), panel);
+            toolGroup.appendPanel(panel.root);
+          }
         }
+        surface.appendChild(toolGroup.root);
       }
-      card.appendChild(toolGroup.root);
     }
 
-    // 等待首增量（T5f：非流式模式显示「{persona} 正在回复中」，文案随 patch 刷新）
-    const waitLabel = el("span", { text: waitText() });
-    const waitRow = el("div", { class: "stream-wait" }, el("span", { class: "spinner" }), waitLabel);
-    const showWait = Boolean(msg.pendingPoll)
-      || (Boolean(msg.streaming) && !msg.text && !msg.reasoningActive && !(msg.tools?.length));
-    waitRow.style.display = showWait ? "" : "none";
-    if (msg.streaming || msg.pendingPoll) card.appendChild(waitRow);
-
-    // 终态修饰
-    if (msg.stopped) {
-      card.appendChild(el("span", { class: "msg-stopped" }, icon("stop", { size: 10 }), t("msg.stopped", "已停止")));
-    }
-    if (msg.failed) {
-      // model_not_multimodal（契约：按「发图被拒」呈现）
-      card.appendChild(el("div", { class: "msg-failed" },
-        icon("warning", { size: 14 }),
-        t("error.modelNotMultimodal", "当前模型不支持图片输入"),
-      ));
-    } else if (msg.error) {
-      const panel = el("div", { class: "error-panel" },
-        el("div", { class: "ep-head" }, icon("warning", { size: 13 }), t("msg.failed", "生成失败")),
-        el("div", { class: "ep-message", text: msg.error }),
-        msg.errorCode ? el("div", { class: "ep-code", text: `code: ${msg.errorCode}` }) : null,
-      );
-      card.appendChild(panel);
+    // 来源脚注挂载（仅助手）
+    if (!isUser && (sourcesHolder.style.display !== "none" || msg.streaming)) {
+      surface.appendChild(sourcesHolder);
     }
 
-    // usage 脚注（可在设置面板关闭）
-    if (msg.usage && settings.showUsage !== false) {
-      card.appendChild(el("div", { class: "msg-usage", text: t("msg.usage", "TOKENS {out}/{total}")
-        .replace("{out}", String(msg.usage.output ?? 0))
-        .replace("{total}", String(msg.usage.total ?? 0)) }));
+    // 等待首增量 / 终态修饰 / usage（仅助手）
+    let waitLabel = /** @type {HTMLElement | null} */ (null);
+    let waitRow = /** @type {HTMLElement | null} */ (null);
+    if (!isUser) {
+      waitLabel = el("span", { text: waitText() });
+      waitRow = el("div", { class: "stream-wait" }, el("span", { class: "spinner" }), waitLabel);
+      const showWait = Boolean(msg.pendingPoll)
+        || (Boolean(msg.streaming) && !msg.text && !msg.reasoningActive && !(msg.tools?.length));
+      waitRow.style.display = showWait ? "" : "none";
+      if (msg.streaming || msg.pendingPoll) surface.appendChild(waitRow);
+
+      if (msg.stopped) {
+        surface.appendChild(el("span", { class: "msg-stopped" }, icon("stop", { size: 10 }), t("msg.stopped", "已停止")));
+      }
+      if (msg.failed) {
+        // model_not_multimodal（契约：按「发图被拒」呈现）
+        surface.appendChild(el("div", { class: "msg-failed" },
+          icon("warning", { size: 14 }),
+          t("error.modelNotMultimodal", "当前模型不支持图片输入"),
+        ));
+      } else if (msg.error) {
+        surface.appendChild(el("div", { class: "error-panel" },
+          el("div", { class: "ep-head" }, icon("warning", { size: 13 }), t("msg.failed", "生成失败")),
+          el("div", { class: "ep-message", text: msg.error }),
+          msg.errorCode ? el("div", { class: "ep-code", text: `code: ${msg.errorCode}` }) : null,
+        ));
+      }
+
+      // usage 脚注（可在设置面板关闭）
+      if (msg.usage && settings.showUsage !== false) {
+        surface.appendChild(el("div", { class: "msg-usage", text: t("msg.usage", "TOKENS {out}/{total}")
+          .replace("{out}", String(msg.usage.output ?? 0))
+          .replace("{total}", String(msg.usage.total ?? 0)) }));
+      }
     }
 
-    // 流式占位登记（供 patchStreaming 原位更新）
-    if (msg.streaming) {
+    // 流式占位登记（供 patchStreaming 原位更新；字段名与 patchStreaming 读取一一对应）
+    if (!isUser && msg.streaming) {
       const genId = store.activeGenOf(currentCid);
       if (genId) {
-        const reasoningBlock = card.querySelector(".reasoning");
+        const reasoningBlock = surface.querySelector(".reasoning");
         streamingRefs = {
           genId,
           msgId: msg.id,
@@ -580,13 +595,15 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     return wrap;
   }
 
-  /* ── 段合并行拆分（v0.6.0） ─────────────────────────── */
+  /* ── 段合并行拆分（v0.6.0 assistant / v0.6.1 user） ─── */
 
   /**
-   * 段合并行拆分：消息带 segments 元数据（后端 ≥2 段时透传 content.segments）
-   * 时拆为 N 个段气泡（一段一条；id = m_<行id>:<index>，与 live 终态段气泡
-   * 精确衔接），否则原样返回（整条渲染）。整轮修饰（reasoning/tools/
-   * attachments/usage/stats/stopped/error）挂末段——与 store 终态段气泡构造
+   * 段合并行拆分：消息带显式 segments 元数据（assistant 为 v0.6.0 LLM 分段、
+   * user 为 v0.6.1 合并发送的多段输入；后端 ≥2 段时透传 content.segments）
+   * 时拆为 N 个段气泡（一段一条；assistant id = m_<行id>:<index>，与 live 终态
+   * 段气泡精确衔接；user id = <本地/行id>:<index>），否则原样返回（整条渲染；
+   * 绝不按换行反推段边界）。整轮修饰（reasoning/tools/attachments/usage/
+   * stats/stopped/error）挂末段——与 store 终态段气泡构造
    * （segmentTerminalMessage）同构；stats/usage 挂末段为最小改动选择（行级
    * 修饰在多段下逐段重复渲染，且 usage 脚注/统计恢复以「最近一条带 stats 的
    * 消息」为准，末段即该行最后落点）。正文 text 保持换行合并拼接，拆分仅
@@ -596,7 +613,16 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
    */
   function splitSegmentedMessage(msg) {
     const segments = msg?.segments;
-    if (msg?.role !== "assistant" || !Array.isArray(segments) || segments.length < 2) {
+    // user（v0.6.1 用户侧多段输入）与 assistant（v0.6.0 LLM 分段）共用同一
+    // 显式 segments 契约：数组 ≥2 项且每项为非空字符串才拆；否则原样返回。
+    // queued 预览卡无 segments（每项本就独立 text），自然走 [msg] 分支。
+    if (
+      !msg
+      || (msg.role !== "user" && msg.role !== "assistant")
+      || !Array.isArray(segments)
+      || segments.length < 2
+      || !segments.every((seg) => typeof seg === "string" && seg.length > 0)
+    ) {
       return [msg];
     }
     return segments.map((text, index) => {
@@ -605,6 +631,9 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
         id: `${msg.id}:${index}`,
         text: String(text ?? ""),
         segments: null,
+        // 段序（纯显示元数据，供 meta 行 mono 微字标 SEG 序号）
+        segmentIndex: index + 1,
+        segmentTotal: segments.length,
       });
       if (index < segments.length - 1) {
         piece.reasoning = null;
@@ -625,7 +654,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
 
   /** 无会话空态（W4）：只提示暂无对话；发送即以宿主默认人格建会话，不再展示人格速选卡。 */
   function buildEmptyNoConversation() {
-    return el("div", { class: "empty-state" },
+    return el("div", { class: "empty-state", "data-watermark": t("empty.watermark", "DIALOGUE") },
       el("img", { src: "./assets/empty-state.svg", alt: "", class: "es-decoration" }),
       el("div", { class: "es-title", text: t("empty.noConvoTitle", "暂无对话") }),
       el("div", { class: "es-hint", text: t("empty.noConvoHint", "在下方输入框发送消息，即以宿主默认人格开启会话。") }),
@@ -638,7 +667,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     const personaName = store.personaOf(convo?.persona_id)?.name
       ?? store.state.personas.find((p) => p.is_default)?.name
       ?? "";
-    return el("div", { class: "empty-state" },
+    return el("div", { class: "empty-state", "data-watermark": t("empty.watermark", "DIALOGUE") },
       el("img", { src: "./assets/empty-state.svg", alt: "", class: "es-decoration" }),
       el("div", { class: "es-hint", text: t("empty.emptyConvoHint", "发送第一条消息，开始与「{persona}」的对话。")
         .replace("{persona}", personaName) }),
@@ -713,7 +742,13 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     const refs = streamRenderRefs;
     if (!refs) return;
     streamRenderAt = Date.now();
-    applyMarkdown(refs.mdHost, refs.latestText, refs.cursor, refs.refCtx);
+    applyMarkdown(
+      refs.mdHost,
+      refs.latestText,
+      refs.cursor,
+      refs.refCtx,
+      t("msg.mathError", "公式解析失败"),
+    );
     // 来源脚注与正文同帧同步（refs 只随 text_delta 进入正文，无需独立节流）
     syncSourcesFooter(refs.sourcesHolder, refs.msgId, refs.latestText, refs.refCtx.refs);
     if (pinned) scrollToBottom();

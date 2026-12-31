@@ -432,6 +432,19 @@ async def _map_platform_row(row, data_dir) -> dict | None:
     if attachments:
         message["attachments"] = attachments
 
+    # 段元数据（user v0.6.1 / bot v0.6.0）：content.segments（≥2 段时由
+    # pipeline_bridge 写入）透传为消息字段，前端渲染历史时按它重切 N 个气泡
+    # （id m_<行id>:<index>）；正文 text 保持换行合并拼接不变，segments 为纯
+    # 显示元数据（绝不按换行反推段边界）。user 行仅透传 segments，不含 bot
+    # 专属的 reasoning/tools/usage/stats。
+    segments = content.get("segments")
+    if (
+        isinstance(segments, list)
+        and len(segments) >= 2
+        and all(isinstance(seg, str) for seg in segments)
+    ):
+        message["segments"] = list(segments)
+
     if record_type == "bot":
         reasoning = content.get("reasoning") or pipeline_bridge.extract_reasoning_from_message_parts(parts)
         if reasoning:
@@ -447,13 +460,6 @@ async def _map_platform_row(row, data_dir) -> dict | None:
         agent_stats = content.get("agent_stats")
         if isinstance(agent_stats, dict) and agent_stats:
             message["stats"] = pipeline_bridge.stats_from_agent_stats(agent_stats)
-        # 段合并行元数据（v0.6.0）：content.segments（≥2 段时由 pipeline_bridge
-        # 写入）透传为消息字段，前端渲染历史时按它重切 N 个段气泡（id
-        # m_<行id>:<index>，与 live 终态段气泡精确衔接）；正文 text 保持换行
-        # 合并拼接不变，segments 为纯显示元数据
-        segments = content.get("segments")
-        if isinstance(segments, list) and len(segments) >= 2:
-            message["segments"] = [str(seg) for seg in segments if isinstance(seg, str)]
     return message
 
 

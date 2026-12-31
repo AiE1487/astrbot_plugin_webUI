@@ -88,6 +88,8 @@ from pathlib import Path, PurePosixPath
 from astrbot.api import logger
 from astrbot.api.star import Context
 
+from . import user_segments
+
 # ---------------------------------------------------------------------------
 # 常量（会话标识映射，§0.2）
 # ---------------------------------------------------------------------------
@@ -423,11 +425,41 @@ def strip_message_parts_path_fields(message_parts: list[dict]) -> list[dict]:
     return [{k: v for k, v in part.items() if k != "path"} for part in message_parts if isinstance(part, dict)]
 
 
+def _effective_user_segments(segments) -> list[str] | None:
+    """bridge 内部防御：无效值/不足 2 段返回 None（不阻断注入，仅不写元数据）。"""
+    if segments is None:
+        return None
+    try:
+        return user_segments.effective_user_segments(segments)
+    except user_segments.InvalidSegmentsError:
+        return None
+
+
+def _parts_with_canonical_plain(parts: list[dict], plain_text: str) -> list[dict]:
+    """返回 parts 副本：plain part 正文固定为权威正文（缺失则前置补齐、多余折叠）。"""
+    copied: list[dict] = []
+    plain_placed = False
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        item = dict(part)
+        if item.get("type") == "plain":
+            if plain_placed:
+                continue  # 仅保留首个 plain 位，避免重复正文
+            item["text"] = plain_text
+            plain_placed = True
+        copied.append(item)
+    if not plain_placed:
+        copied.insert(0, {"type": "plain", "text": plain_text})
+    return copied
+
+
 async def inject_user_message(
     context: Context,
     cid: str,
     parts: list[dict],
     gen_id: str,
+    segments: list[str] | None = None,
 ) -> dict:
     """把一条用户消息注入 webchat 管道（§0.2 注入三步，顺序固定）。
 
@@ -437,6 +469,11 @@ async def inject_user_message(
     ``{"message", "flags", "message_id", "turn_id"}``
     （selected_provider/selected_model 留空走 umo 绑定）。**不调用 set_listener**。
 
+    ``segments``（v0.6.1 用户侧分段，有效 >=2 段时）：展示历史 content 顶层写
+    ``segments`` 元数据（前端刷新后重切 N 个用户气泡的唯一依据）；历史与队列
+    的 plain 正文都用 ``"\\n".join(segments)``（不向 LLM prompt 加任何标记）。
+    历史 parts 照常剥 ``path``，队列 parts 为副本（保留路径字段，供适配器定位）。
+
     Returns:
         ``{"back_queue": asyncio.Queue, "turn_id": str}``。
 
@@ -445,13 +482,29 @@ async def inject_user_message(
     """
     mgr = webchat_queue_mgr()
     checkpoint = uuid.uuid4().hex
+    effective_segments = _effective_user_segments(segments)
+    if effective_segments is not None:
+        queue_parts = _parts_with_canonical_plain(
+            parts, user_segments.canonical_segment_text(effective_segments)
+        )
+        history_content: dict = {
+            "type": "user",
+            "message": strip_message_parts_path_fields(queue_parts),
+            "segments": list(effective_segments),
+        }
+    else:
+        queue_parts = parts
+        history_content = {
+            "type": "user",
+            "message": strip_message_parts_path_fields(parts),
+        }
     try:
         # ① 用户消息落平台历史（dashboard 唯一用户落库点在 chat_service.py:1419-1431，
         #    插件注入必须自补；签名按 platform_message_history_mgr.py:11-30 实源）
         await message_history_manager(context).insert(
             platform_id=UMO_PLATFORM,
             user_id=cid,
-            content={"type": "user", "message": strip_message_parts_path_fields(parts)},
+            content=history_content,
             sender_id=PLUGIN_CREATOR,
             sender_name=PLUGIN_CREATOR,
             turn_id=checkpoint,
@@ -466,7 +519,7 @@ async def inject_user_message(
                 PLUGIN_CREATOR,
                 cid,
                 {
-                    "message": parts,
+                    "message": queue_parts,
                     "flags": {
                         "enable_streaming": read_streaming_response(context),
                         "enable_reasoning": True,

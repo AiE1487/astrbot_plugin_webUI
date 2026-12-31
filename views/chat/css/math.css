@@ -1,0 +1,100 @@
+/**
+ * math.css — 公式渲染样式（独立于 chat.css；tokens 变量全部带兜底）。
+ *
+ * 约定：所有 border-radius 为 0；只写数学相关样式；
+ * KaTeX 自身样式由 ../vendor/katex/katex.min.css 提供（先加载，本文件覆盖细节）。
+ */
+
+/* ── 块级公式 ─────────────────────────────────────────── */
+.math-block {
+  display: block;
+  max-width: 100%;
+  margin: 6px 0;
+  padding: 4px 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+  border-radius: 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.math-block .math-inner {
+  display: block;
+}
+
+/* 屏蔽 KaTeX 自带 display 的 1em 上下外边距（与 .math-block 的内边距叠加会过大留白） */
+.math-block .katex-display {
+  margin: 0;
+  padding: 0;
+  text-align: center;
+}
+
+.math-block .katex-display > .katex {
+  display: inline-block;
+  text-align: initial;
+  white-space: nowrap;
+}
+
+/* ── 行内公式 ─────────────────────────────────────────── */
+.math-inline {
+  display: inline;
+  max-width: 100%;
+  border-radius: 0;
+}
+
+/* 行内公式 + 紧随中文收尾标点的粘合容器：inline-block 整体换行，
+   避免标点被折到下一行行首（避头尾） */
+.md-math-glue {
+  display: inline-block;
+  max-width: 100%;
+}
+
+.math-inline .math-inner {
+  display: inline;
+}
+
+.math-inline .katex {
+  font-size: 1.05em;
+  white-space: normal; /* 超长行内公式允许换行，不撑破容器 */
+}
+
+/* ── 降级 / 解析失败 ──────────────────────────────────── */
+.math-fallback {
+  display: inline-block;
+  max-width: 100%;
+  font-family: var(--font-mono, Consolas, ui-monospace, monospace);
+  font-size: 0.92em;
+  line-height: 1.5;
+  color: var(--text-caption, #3a3935);
+  background: var(--bg-item, rgba(17, 17, 17, 0.04));
+  border: 1px solid var(--line-border, rgba(17, 17, 17, 0.16));
+  border-radius: 0;
+  padding: 1px 5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  vertical-align: baseline;
+}
+
+.math-block.math-fallback {
+  display: block;
+  margin: 6px 0;
+  padding: 6px 10px;
+  text-align: left;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* 解析失败：左侧 2px 信号橙细边（非文字标识）+ 高对比提示色文字
+   （浅色 #B4480B 约 5.2:1、暗色 #F08A4B 约 7:1，均 ≥ 4.5:1；信号橙只用于细边） */
+.math-fallback.is-error {
+  border-left: 2px solid var(--accent-signal, #EA6B1F);
+  color: var(--text-highlight, #B4480B);
+}
+
+/* ── 中文 \text{...} 字体回退 ─────────────────────────── */
+/* 仅覆盖文本模式 span，不改 .katex 根字体（避免破坏公式符号与斜体度量） */
+.katex .mord.text,
+.katex .text {
+  font-family:
+    "Noto Sans SC", "PingFang SC", "Microsoft YaHei", var(--font-body, system-ui, sans-serif);
+}

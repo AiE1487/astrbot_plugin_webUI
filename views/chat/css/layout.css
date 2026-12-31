@@ -1,11 +1,11 @@
 /**
- * layout.css — 应用外壳三栏布局（开发计划 §6.2 布局图）。
+ * layout.css — 应用外壳三栏布局（临床纸面风格）。
  *
  * 网格：
- *   顶栏 56px（跨全宽）
- *   行 2：侧栏 280px | 消息流列（内部 max-860 居中） | 右轨 64px
+ *   顶栏 58px（跨全宽，半透纸面 + blur）
+ *   行 2：侧栏 280px | 消息流列（内部 max-880 居中，方格纸底） | 右轨 52px
  *   行 3：输入区（跨 消息流列 + 右轨；侧栏保持通高）
- * 动效（§6.3，纯 CSS）：加载屏淡出 400ms；侧栏折叠 160ms。
+ * 动效（纯 CSS）：加载屏淡出 400ms；侧栏折叠 140ms。
  */
 
 #app {
@@ -27,14 +27,12 @@
   opacity: 1;
 }
 
-/* 侧栏折叠（W3）：折叠类挂 #app，桌面端首列收为 0 —— 对话区/输入区真正扩展占满
-   （原实现只把 #sidebar 宽度归零，网格列仍保留 280px 导致对话区停在原地）。
-   grid-template-columns 可过渡（现代浏览器），与侧栏 width 过渡叠加为顺滑动画。 */
+/* 侧栏折叠（W3）：折叠类挂 #app，桌面端首列收为 0 */
 #app.app-sidebar-collapsed {
   grid-template-columns: 0 minmax(0, 1fr) var(--rail-w);
 }
 
-/* 消息流宽度自定义（W7 设置面板：标准 860 / 宽 1080 / 全宽；覆盖 :root 变量） */
+/* 消息流宽度自定义（W7 设置面板：normal 880 / wide 1080 / full 100%） */
 #app.flow-wide {
   --flow-max: 1080px;
 }
@@ -43,7 +41,7 @@
   --flow-max: 100%;
 }
 
-/* 手机端抽屉遮罩基础态（W3）：桌面端恒不参与布局与渲染（避免占据网格单元） */
+/* 手机端抽屉遮罩基础态（W3）：桌面端恒不参与布局与渲染 */
 #sidebar-backdrop {
   display: none;
 }
@@ -55,8 +53,10 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 12px 0 14px;
-  background: linear-gradient(180deg, #161616 0%, var(--bg-panel) 100%);
+  padding: 0 14px 0 16px;
+  background: var(--bg-topbar);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line-border);
   position: relative;
   z-index: 30;
@@ -65,15 +65,35 @@
 #topbar .brand {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   min-width: 0;
+  overflow: hidden;
+}
+
+#topbar .brand > div {
+  min-width: 0;
+  overflow: hidden;
+}
+
+#topbar .brand img {
+  border: 1px solid var(--line-border);
+  background: var(--bg-card);
+  padding: 2px;
+}
+
+/* 深色主题下墨色 SVG 资产反相保形（墨→纸白，橙相位不变；加载屏 logo 已内联为 svg） */
+html[data-theme="dark"] #topbar .brand img,
+html[data-theme="dark"] #loading-screen .ls-logo img,
+html[data-theme="dark"] #loading-screen .ls-logo svg {
+  filter: invert(1) hue-rotate(180deg);
 }
 
 #topbar .brand .brand-name {
   font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--text-primary);
   white-space: nowrap;
@@ -82,14 +102,18 @@
 }
 
 #topbar .brand .brand-sub {
-  font-family: var(--font-mono-tag);
-  font-size: 9px;
-  letter-spacing: 0.2em;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  line-height: 1.4;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
   color: var(--text-secondary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* 当前人格名 + 青色下划线（§6.2 顶栏） */
+/* 当前人格方框芯片（居中）：顶部 mono 小字 + 下方人格名 + 小方点 */
 #persona-indicator {
   position: absolute;
   left: 50%;
@@ -100,27 +124,41 @@
   align-items: center;
   gap: 1px;
   max-width: 40vw;
+  padding: 5px 14px 6px;
+  border: 1px solid var(--line-border);
+  background: var(--bg-bubble);
   pointer-events: none;
 }
 
 #persona-indicator .pi-label {
-  font-family: var(--font-mono-tag);
-  font-size: 8px;
-  letter-spacing: 0.3em;
+  font-family: var(--font-mono);
+  font-size: 7.5px;
+  line-height: 1.3;
+  letter-spacing: 0.22em;
   color: var(--text-secondary);
   text-transform: uppercase;
 }
 
 #persona-indicator .pi-name {
-  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
   font-weight: 600;
+  line-height: 1.3;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 40vw;
-  padding: 0 2px 2px;
-  border-bottom: 2px solid var(--accent);
+}
+
+#persona-indicator .pi-name::after {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  background: var(--accent-signal);
 }
 
 #topbar .topbar-spacer {
@@ -133,39 +171,46 @@
   gap: 6px;
 }
 
-/* 图标按钮（icon-btn hover = 白 30% 底，observations §1） */
+/* 方钮（零圆角细框；悬停反白） */
 .icon-btn {
   width: 32px;
   height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: var(--radius);
-  color: var(--text-caption);
-  background: rgba(255, 255, 255, 0.1);
-  transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out);
+  border: 1px solid var(--line-border);
+  border-radius: 0;
+  background: var(--bg-bubble);
+  color: var(--text-primary);
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
 }
 
 .icon-btn:hover {
-  background: rgba(255, 255, 255, 0.3);
-  color: var(--text-primary);
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-contrast);
 }
 
 .icon-btn:disabled {
-  background: rgba(255, 255, 255, 0.04);
+  background: transparent;
+  color: var(--text-disabled);
+  border-color: var(--line-border);
 }
 
-/* 连接状态点（成功 lime / 重连 warning / 断线 error） */
+/* 连接状态芯片（圆形状态点 ≤10px 允许 50%） */
 .conn-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid var(--line-border);
-  border-radius: var(--radius);
-  background: var(--bg-item);
-  font-family: var(--font-mono-tag);
+  border-radius: 0;
+  background: var(--bg-bubble);
+  font-family: var(--font-mono);
   font-size: 9px;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -182,7 +227,7 @@
 }
 
 .conn-chip.is-reconnecting .conn-dot {
-  background: var(--warning);
+  background: var(--accent-signal);
   animation: conn-pulse 1.1s ease-in-out infinite;
 }
 
@@ -198,19 +243,24 @@
 /* 语言切换（仅 standalone 出现） */
 .locale-btn {
   height: 26px;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 1px solid var(--line-border);
-  border-radius: var(--radius);
-  background: var(--bg-item);
-  font-family: var(--font-mono-tag);
+  border-radius: 0;
+  background: var(--bg-bubble);
+  font-family: var(--font-mono);
   font-size: 9px;
   letter-spacing: 0.14em;
   color: var(--text-caption);
+  transition:
+    background-color var(--t-fast) var(--ease-out),
+    border-color var(--t-fast) var(--ease-out),
+    color var(--t-fast) var(--ease-out);
 }
 
 .locale-btn:hover {
-  background: var(--accent-10);
-  color: var(--text-primary);
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-contrast);
 }
 
 /* ══ 侧栏（外壳；内容样式在 components.css） ═══════════ */
@@ -225,23 +275,13 @@
   overflow: hidden;
   position: relative;
   z-index: 20;
+  transition: width var(--t-fast) var(--ease-out);
 }
 
-/* 半调网点纹理（§6.2/observations §1-4）：侧栏/右轨装饰 */
-#sidebar {
-  background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1.4px);
-  background-size: 9px 9px;
-}
-
-/* 折叠：160ms 宽度过渡（§6.3） */
+/* 折叠：140ms 宽度过渡 */
 #sidebar.sidebar-collapsed {
   width: 0;
   border-right-width: 0;
-  transition: width var(--t-fast) var(--ease-out);
-}
-
-#sidebar {
-  transition: width var(--t-fast) var(--ease-out);
 }
 
 #sidebar .sidebar-inner {
@@ -252,7 +292,7 @@
   min-height: 0;
 }
 
-/* ══ 主列（消息流容器） ═════════════════════════════════ */
+/* ══ 主列（消息流容器：极淡 64px 方格纸底纹） ══════════ */
 
 #chat-column {
   grid-area: main;
@@ -260,7 +300,11 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: var(--bg-page);
+  background-color: var(--bg-page);
+  background-image:
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 64px 64px;
   position: relative;
 }
 
@@ -282,7 +326,7 @@
   pointer-events: auto;
 }
 
-/* 消息滚动容器（内部 .message-flow max-860 居中在 chat.css） */
+/* 消息滚动容器（内部 .message-flow max-880 居中在 chat.css） */
 #chat-scroll {
   flex: 1;
   min-height: 0;
@@ -291,7 +335,19 @@
   scroll-behavior: auto;
 }
 
-/* 会话切换：200ms 淡入 + 8px 上移（§6.3） */
+/* 桌面端：滚动条槽位（8px）常驻，composer 右侧同步补等宽内边距，
+   使输入行与消息卡片在滚动条出现/消失时都保持同一左轴与宽度 */
+@media (min-width: 901px) {
+  #chat-scroll {
+    scrollbar-gutter: stable;
+  }
+
+  #composer {
+    padding-right: 8px;
+  }
+}
+
+/* 会话切换：200ms 淡入 + 8px 上移 */
 #chat-scroll .switch-enter {
   animation: switch-in var(--t-med) var(--ease-out);
 }
@@ -307,7 +363,7 @@
   }
 }
 
-/* ══ 右轨 ══════════════════════════════════════════════ */
+/* ══ 右轨（窄 52px：墨色序号 + mono 总数 + 小橙方块） ═══ */
 
 #right-rail {
   grid-area: rail;
@@ -317,43 +373,64 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 2px;
   overflow: hidden;
   position: relative;
 }
 
-/* 大号青色会话编号 01 / ∞（§6.2 + observations §1-2） */
 #right-rail .rail-num {
   font-family: var(--font-display);
-  font-size: 34px;
-  font-weight: 700;
+  font-size: 28px;
+  font-weight: 800;
   line-height: 1;
-  color: var(--accent);
+  color: var(--text-primary);
   letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
 }
 
 #right-rail .rail-total {
-  font-family: var(--font-mono-tag);
+  font-family: var(--font-mono);
   font-size: 9px;
-  letter-spacing: 0.2em;
+  letter-spacing: 0.1em;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 #right-rail .rail-label {
-  font-family: var(--font-mono-tag);
+  font-family: var(--font-mono);
   font-size: 8px;
-  letter-spacing: 0.26em;
-  color: var(--text-secondary);
+  letter-spacing: 0.22em;
+  color: var(--text-tertiary);
   text-transform: uppercase;
-  margin-top: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-border);
   writing-mode: vertical-rl;
 }
 
+/* 右轨底纹：与主区一致的 1px 方格线（去掉 halftone 点阵残留） */
 #right-rail .rail-deco {
   position: absolute;
   inset: 0;
   z-index: 0;
   pointer-events: none;
+  opacity: 0.6;
+  background-image:
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+/* 右轨底部小橙方块 */
+#right-rail::after {
+  content: "";
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  transform: translateX(-50%);
+  background: var(--accent-signal);
 }
 
 #right-rail .rail-content {
@@ -362,7 +439,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 
 /* ══ 输入区（外壳；内容样式在 components.css） ═════════ */
@@ -370,11 +447,11 @@
 #composer {
   grid-area: composer;
   background: var(--bg-panel);
-  border-top: 1px solid var(--line-border);
+  border-top: 1px solid var(--line-divider);
   min-height: 0;
 }
 
-/* ══ 加载屏（§6.3 / observations §1-5） ════════════════ */
+/* ══ 加载屏（暖纸面 + 墨色进度条 + mono 微字） ═════════ */
 
 #loading-screen {
   position: fixed;
@@ -398,43 +475,56 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   margin-bottom: 96px;
 }
 
 #loading-screen .ls-logo img,
 #loading-screen .ls-logo svg {
-  width: 168px;
+  width: 172px;
   height: auto;
-  opacity: 0.92;
 }
 
 #loading-screen .ls-logo .ls-sub {
-  font-family: var(--font-mono-tag);
+  font-family: var(--font-mono);
   font-size: 10px;
-  letter-spacing: 0.42em;
+  letter-spacing: 0.36em;
   text-transform: uppercase;
   color: var(--text-caption);
-  padding: 3px 10px 3px 13px;
+  padding: 3px 10px 3px 14px;
   border: 1px solid var(--line-divider);
 }
 
-/* 通长进度条：底轨灰白、进度段青（observations §1-5） */
+/* 细边框进度条：暖白透明底轨 + 墨色填充 + 顶端小橙端点 */
 #loading-screen .ls-bar {
   position: absolute;
   left: 4vw;
   right: 4vw;
   bottom: 18vh;
-  height: 6px;
-  background: rgba(255, 255, 255, 0.25);
+  height: 10px;
+  background: var(--bg-bubble);
+  border: 1px solid var(--ink);
+  border-radius: 0;
   overflow: hidden;
 }
 
 #loading-screen .ls-bar .ls-bar-fill {
+  position: relative;
   height: 100%;
   width: 0%;
-  background: var(--accent-strong);
+  background: var(--ink);
+  overflow: hidden;
   transition: width 240ms var(--ease-out);
+}
+
+#loading-screen .ls-bar .ls-bar-fill::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  background: var(--accent-signal);
 }
 
 #loading-screen .ls-status {
@@ -442,12 +532,27 @@
   left: 50%;
   transform: translateX(-50%);
   bottom: calc(18vh - 34px);
-  font-family: var(--font-mono-tag);
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   letter-spacing: 0.18em;
   color: var(--text-caption);
   text-transform: uppercase;
   white-space: nowrap;
+}
+
+#loading-screen .ls-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  background: var(--accent-signal);
+  flex: none;
+}
+
+#loading-screen .ls-status.is-error::before {
+  background: var(--error);
 }
 
 /* boot 失败终态（v0.5.0 条目5）：「加载不成功」提示下方挂刷新重试按钮 */
@@ -465,8 +570,8 @@
 #loading-screen .ls-corner {
   position: absolute;
   bottom: 22px;
-  font-family: var(--font-mono-tag);
-  font-size: 11px;
+  font-family: var(--font-mono);
+  font-size: 10px;
   letter-spacing: 0.16em;
   color: var(--text-secondary);
   text-transform: uppercase;
@@ -496,8 +601,7 @@
 
 .overlay-root.overlay-deep {
   background: var(--mask-deep);
-  /* 登录卡（唯一 deep 使用处）须盖过加载屏（z-100）：standalone 401 时加载屏
-     不淡出、作为登录背景，层级低于 100 会被不透明加载屏完全遮住（v0.3.3 修复） */
+  /* 登录卡（唯一 deep 使用处）须盖过加载屏（z-100） */
   z-index: 110;
 }
 
@@ -506,10 +610,7 @@
   to { opacity: 1; }
 }
 
-/* ══ 窄视口（手机端竖屏，W3）══════════════════════════════
-   放在文件末尾以覆盖上方所有同特异性基础规则（#sidebar/#right-rail）：
-   右轨隐藏、侧栏改抽屉浮层、网格只保留主列，对话区恒占满；
-   抽屉经 transform 滑入滑出，展开时显示遮罩。 */
+/* ══ 窄视口（手机端竖屏，W3）══════════════════════════════ */
 @media (max-width: 900px) {
   #app,
   #app.app-sidebar-collapsed {
@@ -539,10 +640,10 @@
     max-width: 84vw;
     transform: translateX(-104%);
     transition: transform var(--t-fast) var(--ease-out);
-    box-shadow: 12px 0 32px rgba(0, 0, 0, 0.55);
+    box-shadow: 6px 0 0 var(--shadow-hard);
   }
 
-  /* 抽屉展开（非折叠态）：滑入；宽度不参与动画，避免与 transform 叠加抖动 */
+  /* 抽屉展开（非折叠态）：滑入 */
   #app:not(.app-sidebar-collapsed) #sidebar,
   #app:not(.app-sidebar-collapsed) #sidebar.sidebar-collapsed {
     transform: translateX(0);

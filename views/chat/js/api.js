@@ -182,19 +182,24 @@ export function createApi(transport) {
   }
 
   /**
-   * POST send {cid, text, file_ids[]} → {gen_id}（恒 200；校验失败才 4xx）。
+   * POST send {cid, text, file_ids[], segments?[]} → {gen_id}（恒 200；校验失败才 4xx）。
    * 409 双分支：session_busy（同会话生成中）/ concurrency_limit（全局并发满）。
+   * segments（v0.6.1 用户侧分段）：仅当为 ≥2 项的数组时才随请求发送，后端以
+   * "\n".join(segments) 为权威正文并在平台历史写入 segments 元数据。
    * @param {string} cid
    * @param {string} text
    * @param {string[]} fileIds
+   * @param {string[]|null} [segments]
    */
-  async function send(cid, text, fileIds) {
+  async function send(cid, text, fileIds, segments = null) {
     try {
-      const data = await transport.apiPost("send", {
+      const body = {
         cid,
         text,
         file_ids: Array.isArray(fileIds) ? fileIds : [],
-      });
+      };
+      if (Array.isArray(segments) && segments.length >= 2) body.segments = segments;
+      const data = await transport.apiPost("send", body);
       return String(data?.gen_id ?? "");
     } catch (error) {
       throw normalizeError(error);

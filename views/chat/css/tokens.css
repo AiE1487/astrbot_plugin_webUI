@@ -1,70 +1,209 @@
 /**
- * tokens.css — 设计 token 全量落地（UserPlan/开发计划.md §6.1 + ref-site/observations.md §1）。
+ * tokens.css — 临床纸面设计 token（浅色纸面默认 / 深色临床仪器 / 跟随宿主由 app.js 写 data-theme）。
  *
- * 规则（R5）：只复刻风格 token 与布局语言，不引用参考站任何素材/字体文件；
- * Bender / SDK_Sans 用系统字体栈模拟军事感（--font-display / --font-mono-tag）。
- * 交互态（observations §1 / 计划 §6.1）：
- *   按钮 hover = 主色 80% 透明底；卡片 hover = 主色 10% 透明底；
- *   图标按钮 hover = 白 30% 底；输入 focus 边框 = 主色。
+ * 风格约束：
+ * - 暖雪花石膏纸面、1px 建筑细线、零圆角、硬偏移零模糊阴影；
+ * - 信号橙 #EA6B1F 仅用于小方点 / 细线 / 悬停态等小面积点缀；
+ * - 本地字体经 @font-face 声明（相对 css/ → ../assets/fonts/），不引入任何外链资源。
  */
 
-:root {
-  /* ── 底色三级（深色表面） ─────────────────────────────── */
-  --bg-page: #0d0d0d;                       /* 页面底 */
-  --bg-panel: #191919;                      /* 侧栏/输入区/面板标题 */
-  --bg-card: #282828;                       /* 消息卡片 */
-  --bg-item: rgba(255, 255, 255, 0.05);     /* 条目底 */
-  --bg-loading: #1e1e1e;                    /* 加载屏底（observations §1） */
+/* ── 本地字体（阶段 1 已 vendor；路径相对 css/tokens.css） ── */
+@font-face {
+  font-family: "Barlow Condensed";
+  src: url("../assets/fonts/barlow-condensed-700.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
 
-  /* ── 主色与功能色 ─────────────────────────────────────── */
-  --accent: #0098dc;                        /* 青：主操作/高亮/进度/编号 */
-  --accent-strong: #00b0ff;                 /* 高频青色辅助（亮态） */
-  --accent-soft: rgba(0, 152, 220, 0.12);   /* 浅青底（工具结果/选中底） */
-  --accent-80: rgba(0, 152, 220, 0.8);      /* 主按钮 hover（主色 80% 透明） */
-  --accent-10: rgba(0, 152, 220, 0.1);      /* 卡片 hover（主色 10% 透明） */
-  --accent-line: rgba(0, 152, 220, 0.6);    /* 输入 focus 边框 */
-  --brand-lime: #cbff40;                    /* 次强调：成功/在线/busy 呼吸点 */
-  --lime-80: rgba(203, 255, 64, 0.8);       /* lime 按钮 hover */
-  --lime-10: rgba(203, 255, 64, 0.1);
-  --error: #f96f68;
-  --warning: #f5a623;
-  --success: #48d2a0;
+@font-face {
+  font-family: "Barlow Condensed";
+  src: url("../assets/fonts/barlow-condensed-800.woff2") format("woff2");
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+}
 
-  /* ── 文字 ─────────────────────────────────────────────── */
-  --text-primary: #ffffff;
-  --text-caption: #d4d8dd;
-  --text-secondary: #9b9b9b;
-  --text-tertiary: #bbbbbb;
-  --text-disabled: #787878;                 /* 仅禁用态（§6.3 注意） */
-  --text-highlight: #cbff40;
+@font-face {
+  font-family: "Barlow Condensed";
+  src: url("../assets/fonts/barlow-condensed-900.woff2") format("woff2");
+  font-weight: 900;
+  font-style: normal;
+  font-display: swap;
+}
 
-  /* ── 线与遮罩 ─────────────────────────────────────────── */
-  --line-border: rgba(255, 255, 255, 0.1);
-  --line-divider: rgba(255, 255, 255, 0.3);
-  --line-hover: #cbff40;
-  --mask: rgba(0, 0, 0, 0.4);
-  --mask-deep: rgba(0, 0, 0, 0.72);         /* 灯箱/登录层加深 */
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/jetbrains-mono-400.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
 
-  /* ── 字体（不捆绑任何字体文件，R5） ───────────────────── */
-  --font-display: "Saira Condensed", "Rajdhani", "Arial Narrow", system-ui, sans-serif;
-  --font-body: system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-mono-tag: ui-monospace, Consolas, "Courier New", monospace;
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/jetbrains-mono-500.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
 
-  /* ── 布局度量（§6.2） ─────────────────────────────────── */
-  --topbar-h: 56px;
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/jetbrains-mono-700.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ── 浅色纸面（默认签名主题） ─────────────────────────── */
+:root,
+html[data-theme="light"] {
+  color-scheme: light;
+
+  /* 底面与纸面介质 */
+  --bg-page: #EEEDE8;                        /* 主背景暖雪花石膏 */
+  --bg-panel: #F3F2ED;                       /* 侧栏/面板柔光面 */
+  --bg-soft: #F7F6F2;                        /* 柔光底 */
+  --bg-card: #FCFBF8;                        /* 纸面卡片 */
+  --bg-bubble: rgba(255, 255, 255, 0.76);    /* 暖亚克力面 */
+  --bg-item: rgba(17, 17, 17, 0.04);         /* 浅灰细分隔填充 */
+  --bg-loading: #EEEDE8;                     /* 加载屏底色 */
+  --bg-topbar: rgba(243, 242, 237, 0.84);    /* 顶栏半透纸面 */
+  --ice-plate: #DCEAED;                      /* 冰青玻片小面积底（头像底托） */
+
+  /* 墨色与文字 */
+  --ink: #111111;                            /* 主墨色（避免纯黑） */
+  --ink-contrast: #F7F6F2;                   /* 墨底上的反白字 */
+  --ink-muted: #5C5B56;
+  --text-primary: #111111;
+  --text-caption: #3A3935;
+  --text-secondary: #5C5B56;
+  --text-tertiary: #6E6D67;
+  --text-disabled: #8C8B85;                  /* 仅禁用态/非正文装饰 */
+  --text-highlight: #B4480B;
+
+  /* 线与遮罩 */
+  --line: rgba(17, 17, 17, 0.16);            /* 1px 建筑细线 */
+  --line-border: rgba(17, 17, 17, 0.16);
+  --line-divider: rgba(17, 17, 17, 0.42);    /* 强分隔线/滑轨 */
+  --line-strong: rgba(17, 17, 17, 0.42);
+  --line-hover: #EA6B1F;
+  --watermark: rgba(17, 17, 17, 0.04);       /* 巨型背景水印字 */
+  --grid-line: rgba(17, 17, 17, 0.028);      /* 64px 方格纸底纹 */
+  --mask: rgba(17, 17, 17, 0.28);
+  --mask-deep: rgba(17, 17, 17, 0.72);
+
+  /* 信号色（克制的面积） */
+  --accent: #EA6B1F;                         /* 信号橙 */
+  --accent-signal: #EA6B1F;
+  --accent-strong: #D45A12;                  /* 深一号橙（文本可用） */
+  --accent-soft: rgba(234, 107, 31, 0.10);
+  --accent-10: rgba(234, 107, 31, 0.10);
+  --accent-80: rgba(234, 107, 31, 0.8);
+  --accent-line: rgba(234, 107, 31, 0.45);
+  --accent-lime: #9CD12F;                    /* 青柠小方块滑轨标记 */
+  --brand-lime: #9CD12F;
+  --lime-10: rgba(156, 209, 47, 0.10);
+  --lime-80: rgba(156, 209, 47, 0.8);
+  --error: #D91E2A;                          /* 警戒红（细线/小标） */
+  --error-text: #D91E2A;
+  --warning: #C9580F;                        /* 亮色：仅用于边框/圆点/图标 */
+  --warning-text: #A9480B;                   /* 文字用深一号（对纸面 ≥ 4.5:1） */
+  --success: #5B7F1B;                        /* 亮色：仅用于边框/圆点/图标 */
+  --success-text: #4E6E14;                   /* 文字用深一号（对纸面 ≥ 4.5:1） */
+  --link: #B4480B;
+
+  /* 消息骨架与组件介质 */
+  --msg-user-rule: #111111;
+  --msg-assistant-rule: rgba(17, 17, 17, 0.28);
+  --table-head-bg: #F2F1EC;
+  --hard-shadow: rgba(17, 17, 17, 0.035);    /* 消息卡硬偏移 */
+  --shadow-hard: rgba(17, 17, 17, 0.06);     /* 弹层/下拉硬偏移 */
+  --scroll-thumb: rgba(17, 17, 17, 0.24);
+  --scroll-thumb-hover: rgba(17, 17, 17, 0.4);
+
+  /* 字体族 */
+  --font-display: "Barlow Condensed", "Bahnschrift", "DIN Condensed", "Arial Narrow", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", monospace;
+  --font-mono-tag: var(--font-mono);
+  --font-body: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+
+  /* 布局度量 */
+  --topbar-h: 58px;
   --sidebar-w: 280px;
-  --flow-max: 860px;                        /* 消息流最大宽度 */
-  --rail-w: 64px;                           /* 右轨宽度 */
+  --flow-max: 880px;                         /* 消息流最大宽度（normal） */
+  --rail-w: 52px;                            /* 右轨宽度 */
+  --radius: 0px;                             /* 严格零圆角 */
+  --radius-lg: 0px;
 
-  /* ── 动效（§6.3：纯 CSS transition，禁 JS 动画库） ────── */
+  /* 动效（快进慢停无弹性） */
   --ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
-  --t-fast: 160ms;                          /* 侧栏折叠 */
-  --t-med: 200ms;                           /* 会话切换淡入 + 8px 上移 */
-  --t-slow: 400ms;                          /* 加载屏淡出 */
+  --t-fast: 140ms;
+  --t-med: 200ms;
+  --t-slow: 400ms;
+}
 
-  /* ── 组件尺寸 ─────────────────────────────────────────── */
-  --radius: 4px;                            /* 方舟风整体偏硬朗，小圆角 */
-  --radius-lg: 8px;
+/* ── 深色临床仪器主题 ─────────────────────────────────── */
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-page: #0B0B0B;
+  --bg-panel: #141414;
+  --bg-soft: #121212;
+  --bg-card: #161616;
+  --bg-bubble: rgba(24, 24, 24, 0.92);
+  --bg-item: rgba(255, 255, 255, 0.05);
+  --bg-loading: #0B0B0B;
+  --bg-topbar: rgba(20, 20, 20, 0.88);
+  --ice-plate: #182226;
+
+  --ink: #F2F2EE;
+  --ink-contrast: #111111;
+  --ink-muted: #B9B8B2;
+  --text-primary: #F2F2EE;
+  --text-caption: #D2D1CB;
+  --text-secondary: #B9B8B2;
+  --text-tertiary: #9C9B95;
+  --text-disabled: #6E6D67;
+  --text-highlight: #F08A4B;
+
+  --line: rgba(255, 255, 255, 0.16);
+  --line-border: rgba(255, 255, 255, 0.16);
+  --line-divider: rgba(255, 255, 255, 0.32);
+  --line-strong: rgba(255, 255, 255, 0.32);
+  --line-hover: #EA6B1F;
+  --watermark: rgba(255, 255, 255, 0.035);
+  --grid-line: rgba(255, 255, 255, 0.03);
+  --mask: rgba(0, 0, 0, 0.58);
+  --mask-deep: rgba(0, 0, 0, 0.8);
+
+  --accent: #EA6B1F;
+  --accent-signal: #EA6B1F;
+  --accent-strong: #F08A4B;
+  --accent-soft: rgba(234, 107, 31, 0.12);
+  --accent-10: rgba(234, 107, 31, 0.12);
+  --accent-80: rgba(234, 107, 31, 0.8);
+  --accent-line: rgba(234, 107, 31, 0.45);
+  --accent-lime: #9CD12F;
+  --brand-lime: #9CD12F;
+  --lime-10: rgba(156, 209, 47, 0.12);
+  --lime-80: rgba(156, 209, 47, 0.8);
+  --error: #D91E2A;
+  --error-text: #FF6B72;                     /* 暗底错误文字提亮保证对比度 */
+  --warning: #F08A4B;
+  --warning-text: #F08A4B;
+  --success: #A6C74A;
+  --success-text: #A6C74A;
+  --link: #F08A4B;
+
+  --msg-user-rule: rgba(242, 242, 238, 0.55);
+  --msg-assistant-rule: rgba(255, 255, 255, 0.28);
+  --table-head-bg: #1C1C1C;
+  --hard-shadow: rgba(0, 0, 0, 0.35);
+  --shadow-hard: rgba(0, 0, 0, 0.5);
+  --scroll-thumb: rgba(255, 255, 255, 0.22);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.38);
 }
 
 /* ── 基础 reset 与全局 ─────────────────────────────────── */
@@ -86,9 +225,11 @@ body {
   color: var(--text-primary);
   font-family: var(--font-body);
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.7;
+  letter-spacing: 0.01em;
   overflow: hidden;                         /* 滚动交给内部容器 */
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 button,
@@ -103,6 +244,7 @@ button {
   background: none;
   border: none;
   padding: 0;
+  border-radius: 0;
   cursor: pointer;
 }
 
@@ -115,16 +257,21 @@ img {
   max-width: 100%;
 }
 
-/* 键盘可达性：focus 主色描边 */
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+::selection {
+  background: rgba(234, 107, 31, 0.22);
+  color: var(--text-primary);
 }
 
-/* ── 滚动条（深色细轨） ────────────────────────────────── */
+/* 键盘可达性：信号橙 1px 细框 */
+:focus-visible {
+  outline: 1.5px solid var(--accent-signal);
+  outline-offset: 2px;
+}
+
+/* ── 滚动条（细窄方形滑块，墨色/灰色而非青色） ─────────── */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -133,42 +280,32 @@ img {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
-  border-radius: 4px;
+  background: var(--scroll-thumb);
+  border-radius: 0;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
+  background: var(--scroll-thumb-hover);
 }
 
 *::-webkit-scrollbar-track {
   background: transparent;
 }
 
-/* ── 半调网点纹理（observations §1-4；radial-gradient 点阵） ── */
-.halftone {
-  background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1.4px);
-  background-size: 9px 9px;
-}
-
-/* 边缘密、中心疏：mask 渐隐（叠加在 .halftone 上使用） */
-.halftone-fade {
-  -webkit-mask-image: radial-gradient(ellipse at center, transparent 0%, #000 100%);
-  mask-image: radial-gradient(ellipse at center, transparent 0%, #000 100%);
-}
-
-/* ── 等宽军事感标签（工具调用/编号/时间戳，observations §3） ── */
+/* ── 等宽微标签（工具调用/编号/时间戳/统计栏） ─────────── */
 .mono-tag {
-  font-family: var(--font-mono-tag);
+  font-family: var(--font-mono);
   font-size: 10px;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.16em;
   text-transform: uppercase;
 }
 
-/* 展示字体（编号/空态大字） */
+/* 展示字体（品牌大字/编号/空态标题/关键数值） */
 .display-font {
   font-family: var(--font-display);
-  letter-spacing: 0.06em;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
 }
 
 /* 图标基元（icons.js 注入内联 SVG，随 currentColor 着色） */

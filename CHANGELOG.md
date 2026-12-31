@@ -1,5 +1,120 @@
 # 更新日志
 
+## v0.7.0（2026-12-31）
+
+本地公式渲染、用户侧分段显示与临床瑞士纸面风格重设：KaTeX 0.19.6（含 mhchem）
+随插件本地分发，离线渲染行内/块级公式与化学式；合并发送的多段用户输入以显式
+`segments` 传递，界面实时与刷新后均拆成多条用户气泡（后端对话历史与模型上下文
+保持单条换行合并文本）；用户与 LLM 发言统一为同左轴、同宽度、同骨架的版式；
+UI 由明日方舟深色风重设为临床瑞士纸面风格（暖白 `#EEEDE8`、信号橙 `#EA6B1F`、
+青柠小标、本地字体、零圆角、硬偏移细节，浅色默认 / 深色 / 跟随宿主）。
+
+### ① 本地 KaTeX 公式渲染（离线、零外链）
+
+- **本地 vendor（views/chat/vendor/katex/）**：KaTeX 0.19.6 + contrib `mhchem`
+  （`katex.min.js` / `mhchem.min.js` / `katex.min.css` / 20 个 woff2 字体），
+  原样复制未改字节（逐文件大小与 sha256 见 `VENDOR.json`，MIT 许可文本随附）；
+  `index.html` 以相对路径经典脚本加载（mhchem 在 KaTeX 之后注册 `\ce` / `\pu`），
+  不引入 CDN、外链字体或构建步骤。
+- **定界符（新增 views/chat/js/math.js，接入 markdown.js）**：行内 `$...$`、
+  `\(...\)`；块级 `$$...$$`、`\[...\]` 与常见裸数学环境（`align` / `equation` /
+  `gather` / `multline` / `cases` / `matrix` / `pmatrix` / `bmatrix` /
+  `array` 等，见 `MATH_ENVS`）；`\$` 与奇数反斜杠转义不开启公式。
+- **防误判与保护**：
+  - 行内 `$` 采用 Pandoc/GitHub 防货币规则（开头 `$` 后不能空白、闭合 `$` 前不能
+    空白、闭合 `$` 后不能紧跟数字）；
+  - 围栏代码块（``` / ~~~）与行内代码（`x` / `` `a` $b$ ``）内公式永不解析
+    （行内代码与公式按最早出现者竞争、同位置代码优先）；
+  - 表格切分 `splitTableRow` 感知公式/行内代码/转义：`$|x|$`、`\left|x\right|`、
+    `\begin{array}{|c|c|}`、`\|` 不再被误当列分隔符；
+  - 块级公式跨行整体成块，内部空行 / `---` / `#` / `|` 不参与块级语法判定；
+    `$a*b*c$` 内 `*` 不被斜体规则吃掉，粗体/斜体/链接文字内嵌套公式照常渲染。
+- **安全与降级（math.js）**：KaTeX 一律 `trust:false` + `throwOnError:true` +
+  `strict:"warn"` + `maxSize:50` + `maxExpand:1000`，tex 长度上限 20000；解析
+  失败或 KaTeX 未加载一律降级为 `.math-fallback` 纯文本节点（`textContent`，
+  零 innerHTML），解析失败加 `.is-error` 且 title 走 i18n `msg.mathError`。
+- **性能**：成功渲染的公式节点走有界 LRU 缓存（上限 200 条，命中返回
+  `cloneNode` 副本）——流式重渲染同一公式不重复执行 TeX 解析。
+- **流式适配**：未闭合的定界符在流式期间按字面文本输出（不抖动为错误节点），
+  闭合后整块渲染；呼吸光标 `placeCursorAtEnd` 不深入 `.katex` / `.math-block`，
+  段落末尾为行内公式时光标挂在公式节点之后。
+- **样式（新增 views/chat/css/math.css）**：块级公式横向滚动、行内公式可换行不
+  撑破容器，KaTeX 显示公式自带上下间距归一化；行内公式与紧随的中文收尾标点
+  粘合（`.md-math-glue`）避免标点折到行首。
+
+### ② 用户侧分段显示（合并发送 = 多条用户气泡 + 单条合并历史）
+
+- **显式 segments 契约（新增 core/user_segments.py，路由/服务/桥接共用）**：
+  `segments: list[str]` 为有序多段用户输入；规范化 = 每项 `strip()` 去首尾空白、
+  过滤空项、**段内换行保留**（单条内 Shift+Enter 手打多行仍属同一段）；规范化后
+  ≥2 段才生效，权威正文 `"\n".join(segments)`（单换行、不改段内换行）；上限
+  50 段 / 单段 100000 字符 / 总长 100000 字符，非法类型或超限报 400
+  `invalid_segments`（在写库、入队与占位之前拒绝）。
+- **前端发送（composer.js / store.js / api.js）**：合并按钮把当前输入并入待合并
+  队列（按钮显示队列计数徽标）；点发送时按序收集队列各项与当前输入为显式
+  `segments`，≥2 段时连同请求与本地乐观消息一起携带（发送前按后端同口径校验
+  上限，避免先渲染再被 400 回滚）；单段/纯附件沿用原 `text` 逻辑；绝不按换行
+  反推段边界。
+- **后端与模型上下文（routes.py / chat_service.py / pipeline_bridge.py）**：
+  `POST send` 接收 `segments`，平台历史仍落一条用户行，正文为单换行合并文本；
+  历史 content 顶层写 `segments` 元数据（注入队列与历史的 plain 正文统一为权威
+  合并文本，不向 LLM prompt 加任何分隔标记），AstrBot 对话历史与模型上下文
+  保持单条合并正文。
+- **历史回读与渲染（conversation_service.py / store.js / message.js）**：历史
+  出参把 user 行 `content.segments`（≥2 段）透传为消息字段（与 bot 行同一透传
+  路径）；消息带 `segments` 时拆为 N 个独立用户气泡（id `m_<行id>:<index>`），
+  实时与刷新后同构，多段消息在 meta 行标注段序（`SEG 01/02`）；队列预览卡与
+  单条内容不拆。
+
+### ③ 用户与 LLM 发言统一版式
+
+- 用户消息与助手消息统一为同左轴、同宽度、同骨架的档案版式（`message.js` 统一
+  以 `.msg-surface` 承载正文/附件，用户保留 `.msg-bubble`、助手保留 `.msg-card`
+  类名但几何与宽度完全一致，CSS 同步收敛到同一组 token）；
+- meta 行统一为「角色印章 + 段序/时间 + 状态徽标」结构，待合并徽标的移除钮固定
+  在 meta 行右缘；用户与助手共用同一 `.msg-text`（全局 `.md-content`）Markdown/
+  公式渲染宿主。
+
+### ④ UI 重设：临床瑞士纸面风格
+
+- **设计 token（css/tokens.css）**：整体由明日方舟深色风重设为临床瑞士纸面
+  风格 —— 默认浅色纸面（暖白 `#EEEDE8` 主背景、纸面卡片 `#FCFBF8`、墨色
+  `#111111`、1px 建筑细线、**零圆角** `--radius: 0px`、硬偏移零模糊阴影），
+  信号橙 `#EA6B1F` 仅作小方点/细线/悬停态点缀，青柠 `#9CD12F` 作小方块滑轨
+  标记；深色仪器主题为暗光环境变体。
+- **本地字体（views/chat/assets/fonts/，OFL-1.1）**：Barlow Condensed
+  （700/800/900）与 JetBrains Mono（400/500/700）latin 子集 woff2，经
+  `@font-face` 本地声明（相对 `../assets/fonts/`），零网络请求；许可文本随附。
+- **主题切换（新增 js/theme.js，接入 app.js / store.js / panels.js）**：支持
+  浅色默认 / 深色 / 跟随宿主三态，顶栏一键切换、设置面板可选；`auto` 依次取
+  URL `?theme=`、宿主 `onContext.isDark`、首屏注入 `data-theme`、系统
+  `prefers-color-scheme`；`themeMode` 默认 `light` 并经 `normalizeThemeMode`
+  归一化（旧脏值回退 light）；切换经 `applyThemeMode` 统一落 `data-theme`，
+  首屏尽早应用避免闪屏。
+- **清除外部参考站痕迹**：移除明日方舟式青色/半调网点/无限符号 `∞` 与外链文案；
+  右轨改为真实会话序号 + 会话总数 + 小橙方块；移除加载屏箭头符号，图标统一走
+  `icons.js` 内联 SVG；新增主题/加载屏/顶栏/段序等文案同步四处 i18n
+  （`.astrbot-plugin/i18n/{zh-CN,en-US}.json` 与 `bridge-client.js` 的
+  `TRANSLATIONS`）。
+- **输入区与排版细节**：输入框 autoGrow 计入边框高度（空输入框不再常驻滚动条）；
+  窄屏（≤600px）切换短占位文案并放大输入字号（iOS 聚焦不缩放）；表格外层新增
+  横向滚动容器。
+
+### 顺带修复与元数据
+
+- **版本号重复 v 修复**：加载屏与侧栏脚注在 health 的版本已带 `v` 时曾显示
+  `vvX.Y.Z`；现统一经 `formatVersion` / `stripLeadingV` 去掉前导 `v` 再拼
+  `vX.Y.Z`（`app.js`、`sidebar.js`）。
+- **PLUGIN_VERSION 漂移同步**：`views/chat/js/bridge-client.js` 的
+  `PLUGIN_VERSION` 从 `0.5.3` 同步到 `0.7.0`，与 `metadata.yaml` 版本一致。
+- **许可声明**：新增根目录 `THIRD_PARTY_NOTICES.md`，列明 KaTeX 0.19.6（MIT，
+  含完整许可文本与 mhchem）及 Barlow Condensed / JetBrains Mono（OFL-1.1）
+  本地分发信息；`README.md` 与 `metadata.yaml` 同步更新版本、风格与功能描述。
+- **自测更新（tests/selftest.py）**：新增 U 组用户侧分段契约（合并发送 → 单换行
+  合并行 + segments 元数据 → 历史回读透传 / 附件组合 / 非法 segments 400 拒绝 /
+  session_busy 不绕过）与 `user_segments` docstring 覆盖，`selftest` 断言数增至
+  518 项；配套 Node 公式单测（30 项）与无头 Edge 端到端验收（8 组场景）。
+
 ## v0.6.0（2026-12-05）
 
 分段回复契约重构：「一次分段内容一条消息；后端保持一轮一条合并行」（SSE

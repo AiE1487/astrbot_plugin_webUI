@@ -43,6 +43,7 @@
 
 import { safeStorage } from "./bridge-client.js";
 import { createStreamManager, createWatchManager } from "./sse.js";
+import { normalizeThemeMode } from "./theme.js";
 import { toast } from "./components/panels.js";
 
 const KEY_CURRENT_CID = "webui.currentCid";
@@ -52,6 +53,12 @@ const KEY_UI_SETTINGS = "webui.uiSettings";
 /** UI 设置宿主侧同步防抖（快速连点开关只发最后一帧全量）。 */
 const UI_SETTINGS_SYNC_DEBOUNCE_MS = 400;
 
+/** 用户分段上限（与后端 core/user_segments.py MAX_SEGMENTS / MAX_SEGMENT_CHARS /
+ *  MAX_TOTAL_CHARS 对齐）：发送前校验，避免先渲染 N 段乐观气泡再被 400 回滚 */
+const MAX_SEGMENTS = 50;
+const MAX_SEGMENT_CHARS = 100000;
+const MAX_TOTAL_CHARS = 100000;
+
 /** UI 自定义默认值（W6/W7）：头像默认隐藏，布局/组件按原始设计。 */
 const UI_SETTINGS_DEFAULTS = {
   showAvatars: false,        // 消息头像（默认不显示）
@@ -60,8 +67,9 @@ const UI_SETTINGS_DEFAULTS = {
   showTimestamps: true,      // meta 行时间戳
   showUsage: true,           // TOKENS 用量脚注
   showReasoningDefault: false, // 思考内容默认展开（初值取宿主配置）
-  flowWidth: "normal",       // 消息流宽度：normal(860) | wide(1080) | full
+  flowWidth: "normal",       // 消息流宽度：normal(880) | wide(1080) | full(100%)
   compact: false,            // 紧凑模式（更小间距/内边距）
+  themeMode: "light",        // 主题：light（浅色纸面）| dark（深色仪器）| auto（跟随宿主）
 };
 
 /** @returns {string} */
@@ -117,6 +125,10 @@ function normalizeMessage(raw) {
     stopped: Boolean(raw?.stopped),
     // failed 可由分类 code 派生（如刷新恢复 model_not_multimodal 的专属文案）
     failed: Boolean(raw?.failed) || String(raw?.error_code ?? raw?.errorCode ?? "") === "model_not_multimodal",
+    // 段序显示元数据（SEG 01/02）：归一化必须保留，否则流式终态段气泡与刷新后
+    // 历史行级拆分（message.js splitSegmentedMessage 注入同名字段）不同构
+    segmentIndex: Number.isInteger(raw?.segmentIndex) ? raw.segmentIndex : null,
+    segmentTotal: Number.isInteger(raw?.segmentTotal) ? raw.segmentTotal : null,
     local: Boolean(raw?.local),
     pendingPoll: Boolean(raw?.pendingPoll),
   };
@@ -157,6 +169,9 @@ function segmentTerminalMessage(base, index, rowId, segments) {
     role: "assistant",
     ts: base.ts,
     text: String(segment.text ?? ""),
+    // 与刷新后 splitSegmentedMessage 的段序元数据同构（meta 行 SEG 标一致）
+    segmentIndex: index + 1,
+    segmentTotal: segments.length,
   });
   if (index === segments.length - 1) {
     if (base.reasoning) message.reasoning = base.reasoning;
@@ -277,6 +292,7 @@ export function createStore({ api, transport, t }) {
       showReasoningDefault: state.showReasoningDefault,
       ...(storedSettings && typeof storedSettings === "object" ? storedSettings : {}),
     };
+    state.uiSettings.themeMode = normalizeThemeMode(state.uiSettings.themeMode);
   } catch {
     state.uiSettings = { ...UI_SETTINGS_DEFAULTS };
   }
@@ -295,6 +311,7 @@ export function createStore({ api, transport, t }) {
       const remote = await api.getUiSettings();
       if (remote && !Array.isArray(remote)) {
         state.uiSettings = { ...state.uiSettings, ...remote };
+        state.uiSettings.themeMode = normalizeThemeMode(state.uiSettings.themeMode);
         emit("ui");
       }
     } catch {
@@ -1088,9 +1105,12 @@ export function createStore({ api, transport, t }) {
 
   /**
    * 发送消息。attachmentMetas 为 composer 上传完成后的附件元数据（契约同构）。
-   * @param {{text: string, attachments?: any[]}} params
+   * segments（v0.6.1 用户侧分段）：规范化后 ≥2 段时作为显式段边界随消息
+   * 发送与本地乐观消息携带（渲染层按它立即重切 N 个用户气泡）；否则忽略并
+   * 沿用原单条 text 行为（绝不按换行反推段边界）。
+   * @param {{text: string, segments?: string[]|null, attachments?: any[]}} params
    */
-  async function sendMessage({ text, attachments = [] }) {
+  async function sendMessage({ text, segments = null, attachments = [] }) {
     let cid = state.currentCid;
     if (!cid) {
       // 无会话时按默认人格自动建会话（F6：无引导可完成「选人格→发消息」）
@@ -1103,12 +1123,31 @@ export function createStore({ api, transport, t }) {
     if (conversationOf(cid)?.legacy) {
       throw new Error(t("composer.legacyNotice", "旧版会话为只读归档，无法继续对话"));
     }
+    // 分段规范化（与后端 user_segments 契约一致）：strip、去空，≥2 段才保留；
+    // 保留后正文以单换行 join 为权威（与后端历史/回读同源），不足 2 段原样用 text
+    const cleanSegments = Array.isArray(segments)
+      ? segments
+        .map((item) => String(item ?? "").trim())
+        .filter((item) => item.length > 0)
+      : [];
+    const keptSegments = cleanSegments.length >= 2 ? cleanSegments : null;
+    // 与后端一致的上限校验（仅多段发送时生效；单段/普通 text 不受此限制）
+    if (
+      keptSegments
+      && (keptSegments.length > MAX_SEGMENTS
+        || keptSegments.some((item) => item.length > MAX_SEGMENT_CHARS)
+        || keptSegments.join("\n").length > MAX_TOTAL_CHARS)
+    ) {
+      throw new Error(t("error.segmentsTooLarge", "合并内容过多：最多 50 段，且总长度不超过 100000 字符"));
+    }
+    const fullText = keptSegments ? keptSegments.join("\n") : text;
     const fileIds = attachments.map((meta) => String(meta.file_id));
     const userMessage = normalizeMessage({
       id: localId(),
       role: "user",
       ts: new Date().toISOString(),
-      text,
+      text: fullText,
+      segments: keptSegments,
       attachments,
       local: true,
     });
@@ -1124,7 +1163,7 @@ export function createStore({ api, transport, t }) {
       // 评审发现 4）；登记活跃 gen_id 使 stop/<gen_id> 在降级模式同样可用（发现 9）
       if (!state.streamAvailable) {
         const baselineTotal = Number(entry.total ?? 0);
-        const genId = await api.send(cid, text, fileIds);
+        const genId = await api.send(cid, fullText, fileIds, keptSegments);
         entry.messages.push(normalizeMessage({
           id: localId(),
           role: "assistant",
@@ -1139,7 +1178,7 @@ export function createStore({ api, transport, t }) {
         return { cid, genId };
       }
 
-      const genId = await api.send(cid, text, fileIds);
+      const genId = await api.send(cid, fullText, fileIds, keptSegments);
       const stream = /** @type {StreamState} */ ({
         genId,
         cid,
@@ -1335,6 +1374,8 @@ export function createStore({ api, transport, t }) {
         role: "assistant",
         ts: segment.ts || "",
         text: String(segment.text ?? ""),
+        // 流式未终态时总段数未知：只记段序，终态/刷新后补全 SEG 标
+        segmentIndex: Number.isInteger(segment.index) ? segment.index + 1 : null,
       }));
     const streamView = {
       id: `stream:${genId}`,
@@ -1443,7 +1484,9 @@ export function createStore({ api, transport, t }) {
     },
     /** UI 自定义合并写入（设置面板；持久化 safeStorage + 防抖同步宿主侧，W7/v0.3.1）。 */
     updateUiSettings: (patch) => {
-      state.uiSettings = { ...state.uiSettings, ...patch };
+      const nextPatch = patch && typeof patch === "object" ? { ...patch } : {};
+      if ("themeMode" in nextPatch) nextPatch.themeMode = normalizeThemeMode(nextPatch.themeMode);
+      state.uiSettings = { ...state.uiSettings, ...nextPatch };
       safeStorage.setJson(KEY_UI_SETTINGS, state.uiSettings);
       emit("ui");
       scheduleUiSettingsSync();

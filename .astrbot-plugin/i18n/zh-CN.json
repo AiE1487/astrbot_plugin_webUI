@@ -1,8 +1,8 @@
 {
   "metadata": {
-    "display_name": "酒馆风对话 WebUI",
-    "short_desc": "类 SillyTavern 风格的 AstrBot 对话 WebUI，双入口、流式回复、人格选择。",
-    "desc": "在 AstrBot WebUI 中提供类 SillyTavern（酒馆）风格的对话视图 —— 人格选择、流式回复、思考与工具调用展示、附件对话；Dashboard 内嵌视图与独立端口页双入口，单用户共享会话池。"
+    "display_name": "临床纸面风对话 WebUI",
+    "short_desc": "临床瑞士纸面风格的 AstrBot 对话 WebUI：双入口、流式回复、本地 LaTeX 公式渲染、用户分段发送。",
+    "desc": "在 AstrBot WebUI 中提供临床瑞士纸面风格的对话视图 —— 浅色纸面默认 / 深色 / 跟随宿主三态主题、人格选择、流式回复、思考与工具调用展示、本地离线 LaTeX 公式渲染（KaTeX + mhchem，无需联网）、用户侧分段发送、附件对话、其他插件的主动回复实时上屏；Dashboard 内嵌视图与独立端口页双入口，单用户共享会话池。"
   },
   "config": {
     "standalone_enabled": {
@@ -86,6 +86,7 @@
       "msg.reasoningDone": "已完成思考",
       "msg.stopped": "已停止",
       "msg.failed": "生成失败",
+      "msg.mathError": "公式解析失败",
       "msg.usage": "TOKENS {out}/{total}",
       "msg.sources": "SOURCES · 参考来源",
       "msg.refMissing": "未找到对应搜索来源",
@@ -98,6 +99,8 @@
       "tools.done": "DONE · 完成",
       "tools.failed": "FAILED · 失败",
       "composer.placeholder": "输入消息，Enter 发送 / Shift+Enter 换行",
+      "composer.placeholderShort": "输入消息…",
+      "composer.scrollBottom": "滚动到底部",
       "composer.send": "发送",
       "composer.stop": "停止",
       "composer.attach": "添加附件",
@@ -127,6 +130,7 @@
       "error.streamUnavailable": "流式不可用",
       "error.subscribeGone": "生成流不存在或已过期",
       "error.pollTimeout": "等待回复超时：生成可能仍在进行，稍后刷新查看",
+      "error.segmentsTooLarge": "合并内容过多：最多 50 段，且总长度不超过 100000 字符",
       "error.transportUnavailable": "加载不成功，请刷新后重试",
       "error.refresh": "刷新重试",
       "login.title": "独立端口访问",
@@ -139,7 +143,7 @@
       "lightbox.download": "下载原图",
       "lightbox.downloadFile": "下载文件",
       "lightbox.previewOnly": "内嵌模式受沙箱限制，仅显示缩略预览",
-      "rail.label": "SESSION",
+      "rail.label": "会话",
       "toast.deleted": "会话已删除",
       "toast.created": "会话已创建",
       "toast.personaSwitched": "已新建人格会话",
@@ -161,7 +165,19 @@
       "settings.compact": "紧凑模式",
       "settings.showTimestamps": "显示时间戳",
       "settings.showUsage": "显示 TOKENS 用量",
-      "settings.showReasoningDefault": "思考内容默认展开"
+      "settings.showReasoningDefault": "思考内容默认展开",
+      "brand.sub": "ASTRBOT // PLUGIN VIEW",
+      "loading.version": "版本",
+      "topbar.persona": "PERSONA",
+      "empty.watermark": "DIALOGUE",
+      "msg.segment": "SEG {index}/{total}",
+      "theme.toggle": "切换主题",
+      "theme.light": "浅色纸面",
+      "theme.dark": "深色仪器",
+      "theme.auto": "跟随宿主",
+      "settings.section.theme": "主题 / Theme",
+      "settings.theme": "主题 / Theme",
+      "settings.themeHint": "浅色纸面为默认主题；深色仪器适配暗光环境；跟随宿主读取宿主当前明暗。"
     }
   }
 }

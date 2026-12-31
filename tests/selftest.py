@@ -113,6 +113,7 @@ import core.routes as routes  # noqa: E402
 import core.sse as sse  # noqa: E402
 import core.standalone as standalone  # noqa: E402
 import core.uistore as uistore  # noqa: E402
+import core.user_segments as user_segments  # noqa: E402
 import core.watch_service as watch_service  # noqa: E402
 from astrbot.api.web import (  # noqa: E402
     PluginUploadFile,
@@ -2798,6 +2799,440 @@ async def _test_routes_attachments() -> None:
 
 
 # ---------------------------------------------------------------------------
+# U. 用户侧分段契约（v0.6.1）：合并发送 = 1 条用户展示历史行（单换行合并正文
+# + content.segments 元数据）→ 历史回读透传 segments（前端按显式数组重切气泡，
+# 绝不按换行反推）；非法 segments 400 拒绝且不写库/不占位；session_busy 不回归
+# ---------------------------------------------------------------------------
+
+
+async def _wait_user_injected(gen_id: str, cid: str, hm: FakeHistoryManager) -> bool:
+    """等待生成任务完成注入三步（平台历史 + back_queue + 会话队列 put）。"""
+    mgr = _stub_queue_mgr()
+    return await wait_for(
+        lambda: gen_id in mgr.back_queues and cid in mgr.queues
+        and mgr.queues[cid].qsize() >= 1 and bool(hm.rows),
+        timeout=2,
+    )
+
+
+async def _finish_user_generation(gen_id: str) -> None:
+    """喂 end 帧并等待生成任务收尾（U 组测试辅助，保持队列纪律可断言）。"""
+    await feed_frames(gen_id, [{"type": "end", "data": "", "streaming": False, "message_id": gen_id}])
+    await asyncio.wait_for(chat_service._GENERATIONS[gen_id]["task"], timeout=5)
+
+
+def _u_route_handlers(plugin: FakePlugin) -> dict[tuple[str, tuple[str, ...]], object]:
+    """注册路由并返回 {(route, sorted(methods)): view} 表（U 组测试辅助）。"""
+    routes.register_routes(plugin)
+    handlers: dict[tuple[str, tuple[str, ...]], object] = {}
+    for route, view, methods, _desc in plugin.context.routes:
+        handlers[(route, tuple(sorted(methods)))] = view
+    return handlers
+
+
+async def _test_user_segments_contract() -> None:
+    print("== U. 用户侧分段契约（合并发送 → 单换行合并行 + segments 元数据 → 历史回读透传） ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    handlers = _u_route_handlers(plugin)
+
+    async def call(route: str, method: str, **kwargs):
+        return await handlers[(route, tuple(sorted([method])))](**kwargs)
+
+    async def new_cid() -> str:
+        stub_request.set_json({"persona_id": None})
+        resp = await call("/astrbot_plugin_webui/conversations", "POST")
+        return resp["data"]["cid"]
+
+    mgr = _stub_queue_mgr()
+    hm = plugin.context.message_history_manager
+
+    # —— 纯函数契约 ——
+    try:
+        user_segments.normalize_user_segments("123")
+        check("U0-1 normalize 非 list 抛 InvalidSegmentsError", False)
+    except user_segments.InvalidSegmentsError:
+        check("U0-1 normalize 非 list 抛 InvalidSegmentsError", True)
+    check(
+        "U0-2 normalize strip/去空/保留段内换行",
+        user_segments.normalize_user_segments([" a\nb ", " ", "\n"]) == ["a\nb"],
+        str(user_segments.normalize_user_segments([" a\nb ", " ", "\n"])),
+    )
+    check(
+        "U0-3 canonical 单换行 join + effective 不足 2 段为 None",
+        user_segments.canonical_segment_text(["a", "b"]) == "a\nb"
+        and user_segments.effective_user_segments([" ", "only"]) is None
+        and user_segments.effective_user_segments(None) is None
+        and user_segments.effective_user_segments(["a", "b"]) == ["a", "b"],
+    )
+
+    # —— U1 基本契约：POST /send segments=["123","456"] ——
+    cid = await new_cid()
+    stub_request.set_json({"cid": cid, "text": "123\n456", "file_ids": [], "segments": ["123", "456"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen_id = resp["data"].get("gen_id", "") if isinstance(resp["data"], dict) else ""
+    check("U1-1 POST /send 带 segments 返回 200 + gen_id", resp["status"] == 200 and len(gen_id) == 32, str(resp))
+    check("U1-2 注入三步落地", await _wait_user_injected(gen_id, cid, hm))
+    check("U1-3 会话队列只收到 1 次 put", mgr.queues[cid].qsize() == 1, str(mgr.queues[cid].qsize()))
+    creator, qcid, payload = await asyncio.wait_for(mgr.queues[cid].get(), timeout=2)
+    check(
+        "U1-4 队列 tuple 形状 + payload.message_id=gen_id",
+        creator == "astrbot_plugin_webui" and qcid == cid and payload["message_id"] == gen_id,
+        str(payload)[:200],
+    )
+    check(
+        "U1-5 payload 首 plain part text == '123\\n456'（prompt 无分段标记）",
+        payload["message"][0] == {"type": "plain", "text": "123\n456"}
+        and [p["type"] for p in payload["message"]] == ["plain"],
+        str(payload["message"]),
+    )
+    check("U1-6 payload.turn_id 非空", isinstance(payload.get("turn_id"), str) and bool(payload["turn_id"]))
+    user_rows = [r for r in hm.rows if r.content.get("type") == "user"]
+    check("U1-7 用户平台展示历史只新增 1 行", len(hm.rows) == 1 and len(user_rows) == 1, str(len(hm.rows)))
+    row_content = user_rows[0].content
+    check(
+        "U1-8 历史行 content.type=user 且 plain 拼接 == '123\\n456'",
+        row_content.get("type") == "user"
+        and pipeline_bridge.collect_plain_text_from_message_parts(row_content["message"]) == "123\n456",
+        str(row_content),
+    )
+    check(
+        "U1-9 历史行 content.segments == ['123','456']",
+        row_content.get("segments") == ["123", "456"],
+        str(row_content.get("segments")),
+    )
+    check("U1-10 turn_id 与队列 payload 一致", user_rows[0].turn_id == payload["turn_id"], f"{user_rows[0].turn_id} != {payload['turn_id']}")
+    hist = await conversation_service.page_history(plugin.context, sandbox, cid, 1, 30)
+    msgs = hist["messages"]
+    check(
+        "U1-11 page_history 回读：role=user、text='123\\n456'、segments=['123','456']",
+        len(msgs) == 1 and msgs[0]["text"] == "123\n456"
+        and msgs[0].get("segments") == ["123", "456"] and msgs[0]["role"] == "user",
+        str(msgs),
+    )
+    check(
+        "U1-12 user 历史行不含 bot 专属字段",
+        not any(k in msgs[0] for k in ("reasoning", "tools", "usage", "stats")),
+        str(msgs[0].keys()),
+    )
+    await _finish_user_generation(gen_id)
+    check("U1-13 收尾：back_queue 清理 + active=None", gen_id not in mgr.back_queues and chat_service.active_generation_id(cid) is None)
+
+    # —— U2 段内换行保留（不被拆段）——
+    cid2 = await new_cid()
+    before = len(hm.rows)
+    stub_request.set_json({"cid": cid2, "text": "ignored", "file_ids": [], "segments": ["line1\nline2", "next"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen2 = resp["data"].get("gen_id", "")
+    check("U2-0 段内换行情景发送 200", resp["status"] == 200 and len(gen2) == 32, str(resp))
+    await _wait_user_injected(gen2, cid2, hm)
+    payload2 = (await asyncio.wait_for(mgr.queues[cid2].get(), timeout=2))[2]
+    row2 = [r for r in hm.rows[before:] if r.content.get("type") == "user"][0]
+    check(
+        "U2-1 段内换行保留：segments 精确 2 段（不被拆成 3 段）",
+        row2.content.get("segments") == ["line1\nline2", "next"] and len(row2.content["segments"]) == 2,
+        str(row2.content.get("segments")),
+    )
+    check(
+        "U2-2 正文 = 'line1\\nline2\\nnext'（历史与 prompt 同源）",
+        pipeline_bridge.collect_plain_text_from_message_parts(row2.content["message"]) == "line1\nline2\nnext"
+        and payload2["message"][0]["text"] == "line1\nline2\nnext",
+        str(payload2["message"][0]),
+    )
+    await _finish_user_generation(gen2)
+
+    # —— U2b 首尾空白规范化 ——
+    cid3 = await new_cid()
+    before = len(hm.rows)
+    stub_request.set_json({"cid": cid3, "text": "x", "file_ids": [], "segments": [" 123 ", " 456 "]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen3 = resp["data"].get("gen_id", "")
+    check("U2b-0 首尾空白情景发送 200", resp["status"] == 200 and len(gen3) == 32, str(resp))
+    await _wait_user_injected(gen3, cid3, hm)
+    payload3 = (await asyncio.wait_for(mgr.queues[cid3].get(), timeout=2))[2]
+    row3 = [r for r in hm.rows[before:] if r.content.get("type") == "user"][0]
+    check(
+        "U2b-1 首尾空白规范化：正文 '123\\n456' + 元数据 ['123','456']",
+        row3.content.get("segments") == ["123", "456"]
+        and pipeline_bridge.collect_plain_text_from_message_parts(row3.content["message"]) == "123\n456"
+        and payload3["message"][0]["text"] == "123\n456",
+        str(row3.content),
+    )
+    await _finish_user_generation(gen3)
+
+    # —— U3 body.text 与 segments 不一致：以 segments 派生正文为准 ——
+    cid4 = await new_cid()
+    before = len(hm.rows)
+    stub_request.set_json({"cid": cid4, "text": "garbage", "file_ids": [], "segments": ["甲", "乙"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen4 = resp["data"].get("gen_id", "")
+    await _wait_user_injected(gen4, cid4, hm)
+    payload4 = (await asyncio.wait_for(mgr.queues[cid4].get(), timeout=2))[2]
+    row4 = [r for r in hm.rows[before:] if r.content.get("type") == "user"][0]
+    hist4 = await conversation_service.page_history(plugin.context, sandbox, cid4, 1, 30)
+    check(
+        "U3-1 text 不一致时以 '\\n'.join(segments) 为准（历史+prompt+回读）",
+        pipeline_bridge.collect_plain_text_from_message_parts(row4.content["message"]) == "甲\n乙"
+        and row4.content.get("segments") == ["甲", "乙"]
+        and payload4["message"][0]["text"] == "甲\n乙"
+        and hist4["messages"][0]["text"] == "甲\n乙"
+        and hist4["messages"][0].get("segments") == ["甲", "乙"],
+        str((row4.content, payload4["message"], hist4["messages"])),
+    )
+    await _finish_user_generation(gen4)
+
+    cid5 = await new_cid()
+    before = len(hm.rows)
+    stub_request.set_json({"cid": cid5, "text": "123\n\n456", "file_ids": [], "segments": ["123", "456"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen5 = resp["data"].get("gen_id", "")
+    await _wait_user_injected(gen5, cid5, hm)
+    await asyncio.wait_for(mgr.queues[cid5].get(), timeout=2)
+    row5 = [r for r in hm.rows[before:] if r.content.get("type") == "user"][0]
+    check(
+        "U3-2 旧 \\n\\n 拼接正文被规范为单换行",
+        pipeline_bridge.collect_plain_text_from_message_parts(row5.content["message"]) == "123\n456"
+        and row5.content.get("segments") == ["123", "456"],
+        str(row5.content),
+    )
+    await _finish_user_generation(gen5)
+
+    # —— U4 单段 / 未传 segments 负向用例：不写 segments 元数据 ——
+    for idx, (seg_payload, text, expected_text) in enumerate(
+        [
+            (["123"], "123", "123"),
+            ([], "单段正文", "单段正文"),
+            ([" ", "123"], "123", "123"),
+        ],
+        start=1,
+    ):
+        cid_n = await new_cid()
+        before = len(hm.rows)
+        body = {"cid": cid_n, "text": text, "file_ids": [], "segments": seg_payload}
+        stub_request.set_json(body)
+        resp = await call("/astrbot_plugin_webui/send", "POST")
+        gen_n = resp["data"].get("gen_id", "")
+        ok_send = resp["status"] == 200 and len(gen_n) == 32
+        injected = await _wait_user_injected(gen_n, cid_n, hm) if ok_send else False
+        check(f"U4-{idx}a 不足 2 段发送 200", ok_send, str(resp))
+        if injected:
+            await asyncio.wait_for(mgr.queues[cid_n].get(), timeout=2)
+        row_n = [r for r in hm.rows[before:] if r.content.get("type") == "user"]
+        hist_n = await conversation_service.page_history(plugin.context, sandbox, cid_n, 1, 30)
+        check(
+            f"U4-{idx}b 不足 2 段不写 content.segments 且正文沿用原 text",
+            len(row_n) == 1 and "segments" not in row_n[0].content
+            and pipeline_bridge.collect_plain_text_from_message_parts(row_n[0].content["message"]) == expected_text
+            and "segments" not in hist_n["messages"][0]
+            and hist_n["messages"][0]["text"] == expected_text,
+            str((row_n[0].content if row_n else None, hist_n["messages"])),
+        )
+        if ok_send:
+            await _finish_user_generation(gen_n)
+
+    # 单条 text 含换行（Shift+Enter，未传 segments）：保留原换行、不写 segments
+    cid6 = await new_cid()
+    before = len(hm.rows)
+    stub_request.set_json({"cid": cid6, "text": "第一行\n第二行", "file_ids": []})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen6 = resp["data"].get("gen_id", "")
+    await _wait_user_injected(gen6, cid6, hm)
+    await asyncio.wait_for(mgr.queues[cid6].get(), timeout=2)
+    row6 = [r for r in hm.rows[before:] if r.content.get("type") == "user"][0]
+    hist6 = await conversation_service.page_history(plugin.context, sandbox, cid6, 1, 30)
+    check(
+        "U4-4 单条 text 含换行（未传 segments）：正文保留换行、无 segments 元数据",
+        pipeline_bridge.collect_plain_text_from_message_parts(row6.content["message"]) == "第一行\n第二行"
+        and "segments" not in row6.content
+        and hist6["messages"][0]["text"] == "第一行\n第二行"
+        and "segments" not in hist6["messages"][0],
+        str((row6.content, hist6["messages"])),
+    )
+    await _finish_user_generation(gen6)
+
+    check(
+        "U4-5 全部生成收尾无残留",
+        all(gen not in mgr.back_queues for gen in (gen_id, gen2, gen3, gen4, gen5, gen6))
+        and chat_service._active_count() == 0,
+    )
+    stub_request.set_json(None)
+
+
+async def _test_user_segments_attachments() -> None:
+    print("== U. 用户侧分段 + 附件（展示历史剥 path、page_history attachments/segments 完整） ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    set_stub_host_data(sandbox)
+    config = {"attachment_text_whitelist": ["txt", "md"], "upload_image_max_mb": 1, "upload_text_max_kb": 200}
+    plugin = make_plugin(sandbox, config=config)
+    handlers = _u_route_handlers(plugin)
+
+    async def call(route: str, method: str, **kwargs):
+        return await handlers[(route, tuple(sorted([method])))](**kwargs)
+
+    mgr = _stub_queue_mgr()
+    hm = plugin.context.message_history_manager
+
+    upload = FakeUpload("u.md", "text/markdown", "附件正文\n第二行".encode("utf-8"))
+    stub_request.set_files({"file": upload})
+    resp = await call("/astrbot_plugin_webui/upload", "POST")
+    fid = resp["data"].get("file_id", "")
+    check("U5-0 附件上传取得 file_id", resp["status"] == 200 and fid.startswith("f_"), str(resp))
+    stub_request.set_files({})
+
+    stub_request.set_json({"persona_id": None})
+    resp = await call("/astrbot_plugin_webui/conversations", "POST")
+    cid = resp["data"]["cid"]
+    stub_request.set_json({"cid": cid, "text": "ignored", "file_ids": [fid], "segments": ["看附件", "另一段"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen = resp["data"].get("gen_id", "")
+    check("U5-1 附件 + segments 发送 200", resp["status"] == 200 and len(gen) == 32, str(resp))
+    check("U5-2 注入落地", await _wait_user_injected(gen, cid, hm))
+    payload = (await asyncio.wait_for(mgr.queues[cid].get(), timeout=2))[2]
+    queue_media = [p for p in payload["message"] if p.get("type") in ("image", "file")]
+    check(
+        "U5-3 队列 payload plain 权威正文 + 媒体 part 保留 path",
+        payload["message"][0] == {"type": "plain", "text": "看附件\n另一段"}
+        and len(queue_media) == 1 and "path" in queue_media[0],
+        str(payload["message"]),
+    )
+    user_rows = [r for r in hm.rows if r.content.get("type") == "user"]
+    content = user_rows[0].content
+    media = [p for p in content["message"] if p.get("type") in ("image", "file")]
+    check(
+        "U5-4 展示历史含 plain 文本 + 媒体 part（path 已剥）",
+        pipeline_bridge.collect_plain_text_from_message_parts(content["message"]) == "看附件\n另一段"
+        and len(media) == 1 and "path" not in media[0] and media[0].get("attachment_id"),
+        str(content),
+    )
+    check("U5-5 展示历史 content.segments 正确", content.get("segments") == ["看附件", "另一段"], str(content.get("segments")))
+    hist = await conversation_service.page_history(plugin.context, sandbox, cid, 1, 30)
+    msg = next(m for m in hist["messages"] if m["role"] == "user")
+    check(
+        "U5-6 page_history attachments 非空 + text/segments 正确",
+        [a.get("file_id") for a in msg.get("attachments") or []] == [fid]
+        and msg["text"] == "看附件\n另一段"
+        and msg.get("segments") == ["看附件", "另一段"],
+        str(msg),
+    )
+    await _finish_user_generation(gen)
+    check("U5-7 收尾：队列清理 + active=None", gen not in mgr.back_queues and chat_service.active_generation_id(cid) is None)
+    stub_request.set_json(None)
+
+
+async def _test_user_segments_rejections() -> None:
+    print("== U. 非法 segments 拒绝（400 invalid_segments / 不写库 / 不占位 / 不卡 busy） ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    handlers = _u_route_handlers(plugin)
+
+    async def call(route: str, method: str, **kwargs):
+        return await handlers[(route, tuple(sorted([method])))](**kwargs)
+
+    mgr = _stub_queue_mgr()
+    hm = plugin.context.message_history_manager
+    stub_request.set_json({"persona_id": None})
+    resp = await call("/astrbot_plugin_webui/conversations", "POST")
+    cid = resp["data"]["cid"]
+
+    invalid_cases = [
+        ("U6-1 非数组 segments", {"cid": cid, "text": "x", "file_ids": [], "segments": "123"}, "invalid_segments"),
+        ("U6-2 含非字符串项", {"cid": cid, "text": "x", "file_ids": [], "segments": ["a", 2]}, "invalid_segments"),
+        ("U6-3 超 50 段数组", {"cid": cid, "text": "x", "file_ids": [], "segments": [f"s{i}" for i in range(51)]}, "invalid_segments"),
+        (
+            "U6-4 单段超长",
+            {"cid": cid, "text": "x", "file_ids": [], "segments": ["a" * (user_segments.MAX_SEGMENT_CHARS + 1), "b"]},
+            "invalid_segments",
+        ),
+        (
+            "U6-5 拼接总长超限",
+            {"cid": cid, "text": "x", "file_ids": [], "segments": ["a" * 60000, "b" * 60000]},
+            "invalid_segments",
+        ),
+        ("U6-6 全空白段且无有效正文", {"cid": cid, "text": "", "file_ids": [], "segments": [" ", "\n"]}, "invalid_request"),
+    ]
+    for name, body, slug in invalid_cases:
+        stub_request.set_json(body)
+        resp = await call("/astrbot_plugin_webui/send", "POST")
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        check(
+            f"{name} -> 400 {slug} 契约错误包",
+            resp.get("status") == 400 and data.get("error") == slug and data.get("code") == 400
+            and set(data.keys()) == {"code", "error", "message"},
+            str(resp),
+        )
+        check(
+            f"{name} 不写历史/不入队/不留 _GENERATIONS 占位",
+            hm.rows == [] and (cid not in mgr.queues or mgr.queues[cid].qsize() == 0)
+            and chat_service._GENERATIONS == {},
+            str((len(hm.rows), mgr.queues.get(cid).qsize() if cid in mgr.queues else None, dict(chat_service._GENERATIONS))),
+        )
+
+    # 非法请求后正常发送：未被卡 busy、占位已清
+    stub_request.set_json({"cid": cid, "text": "恢复发送", "file_ids": [], "segments": ["恢复", "发送"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen = resp["data"].get("gen_id", "") if isinstance(resp["data"], dict) else ""
+    check("U6-7 非法请求后正常发送 200（未被卡 busy）", resp.get("status") == 200 and len(gen) == 32, str(resp))
+    check("U6-8 恢复发送注入落地", await _wait_user_injected(gen, cid, hm))
+    await asyncio.wait_for(mgr.queues[cid].get(), timeout=2)
+    await _finish_user_generation(gen)
+    check(
+        "U6-9 恢复发送收尾：队列清理 + active=None",
+        gen not in mgr.back_queues and chat_service.active_generation_id(cid) is None,
+    )
+    stub_request.set_json(None)
+
+
+async def _test_user_segments_session_busy() -> None:
+    print("== U. 用户侧分段 session_busy 409（合法 segments 不绕过 single-flight） ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    handlers = _u_route_handlers(plugin)
+
+    async def call(route: str, method: str, **kwargs):
+        return await handlers[(route, tuple(sorted([method])))](**kwargs)
+
+    mgr = _stub_queue_mgr()
+    hm = plugin.context.message_history_manager
+    stub_request.set_json({"persona_id": None})
+    resp = await call("/astrbot_plugin_webui/conversations", "POST")
+    cid = resp["data"]["cid"]
+
+    stub_request.set_json({"cid": cid, "text": "第一", "file_ids": [], "segments": ["第一", "段"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    gen = resp["data"].get("gen_id", "")
+    check("U7-0 首个分段发送 200", resp["status"] == 200 and len(gen) == 32, str(resp))
+    check("U7-0b 注入落地", await _wait_user_injected(gen, cid, hm))
+    await asyncio.wait_for(mgr.queues[cid].get(), timeout=2)
+    rows_before = len(hm.rows)
+
+    stub_request.set_json({"cid": cid, "text": "二\n三", "file_ids": [], "segments": ["二", "三"]})
+    resp = await call("/astrbot_plugin_webui/send", "POST")
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    check(
+        "U7-1 活跃生成时带 segments 再发送 -> 409 session_busy",
+        resp.get("status") == 409 and data.get("error") == "session_busy" and data.get("code") == 409,
+        str(resp),
+    )
+    check(
+        "U7-2 被拒不新增用户历史行",
+        len(hm.rows) == rows_before and len([r for r in hm.rows if r.content.get("type") == "user"]) == 1,
+        str(len(hm.rows)),
+    )
+    check("U7-3 被拒不入队", mgr.queues[cid].qsize() == 0, str(mgr.queues[cid].qsize()))
+
+    await _finish_user_generation(gen)
+    check(
+        "U7-4 收尾：队列清理 + active=None",
+        gen not in mgr.back_queues and chat_service.active_generation_id(cid) is None,
+    )
+    stub_request.set_json(None)
+
+
+# ---------------------------------------------------------------------------
 # R. 宿主实源锚点（条件核对）：.astrbot-src 为 gitignored 的本地 vendored 宿主
 # 源（4.30.3），存在时核对条目4/7 的承重假设（三路投递/仅被动兜底落库/complete
 # 帧消息边界/ws_sub_ 前缀/back_queues 字段/end 唯一性）；缺席（未随 checkout）
@@ -2896,7 +3331,7 @@ def check_docstrings() -> None:
     modules = (
         routes, persona_service, conversation_service, chat_service,
         attachment_service, pipeline_bridge, uistore, sse, standalone,
-        watch_service,
+        watch_service, user_segments,
     )
     bad: list[str] = []
     for module in modules:
@@ -2941,6 +3376,10 @@ def main() -> int:
     asyncio.run(_test_standalone_logic())
     test_routes()
     asyncio.run(_test_routes_attachments())
+    asyncio.run(_test_user_segments_contract())
+    asyncio.run(_test_user_segments_attachments())
+    asyncio.run(_test_user_segments_rejections())
+    asyncio.run(_test_user_segments_session_busy())
     test_stub_surfaces()
     test_host_source_anchors()
     check_i18n_contract()

@@ -4,6 +4,7 @@
  */
 
 import { el, icon } from "../icons.js";
+import { normalizeThemeMode } from "../theme.js";
 
 /* ══ 工具调用面板（M3 ③ / §6.3） ═══════════════════════ */
 
@@ -470,6 +471,38 @@ export function openSettingsPanel({ store, t }) {
     );
   }
 
+  /** 主题模式分段选择（light / dark / auto），即时生效并持久化。 */
+  function themeRow() {
+    const options = [
+      { value: "light", label: t("theme.light", "浅色纸面") },
+      { value: "dark", label: t("theme.dark", "深色仪器") },
+      { value: "auto", label: t("theme.auto", "跟随宿主") },
+    ];
+    const seg = el("div", { class: "sp-seg" });
+    const currentMode = () => normalizeThemeMode(store.state.uiSettings?.themeMode);
+    const render = () => {
+      const active = currentMode();
+      seg.replaceChildren(...options.map((opt) => el("button", {
+        class: `sp-seg-btn${active === opt.value ? " is-active" : ""}`,
+        type: "button",
+        text: opt.label,
+        onclick: () => {
+          store.updateUiSettings({ themeMode: opt.value });
+          render();
+        },
+      })));
+    };
+    render();
+    // 顶栏主题按钮 / 其它入口改动主题时同步选中态（面板关闭时退订）
+    unsubscribers.push(store.on((topics) => {
+      if (topics.has("ui") && seg.isConnected) render();
+    }));
+    return el("div", { class: "sp-row" },
+      el("span", { class: "sp-label", text: t("settings.theme", "主题 / Theme") }),
+      seg,
+    );
+  }
+
   function section(label, ...rows) {
     return el("div", { class: "sc-section" },
       el("div", { class: "sc-section-label", text: label }),
@@ -490,6 +523,11 @@ export function openSettingsPanel({ store, t }) {
       closeButton,
     ),
     el("div", { class: "sc-body" },
+      section(
+        t("settings.section.theme", "主题 / Theme"),
+        themeRow(),
+        el("div", { class: "sc-hint", text: t("settings.themeHint", "浅色纸面为默认主题；深色仪器适配暗光环境；跟随宿主读取宿主当前明暗。") }),
+      ),
       section(
         t("settings.section.avatars", "头像"),
         switchRow("settings.showAvatars", "显示消息头像", "showAvatars"),

@@ -1,0 +1,66 @@
+{
+  "date": "2026-12-31",
+  "note": "@fontsource 字体包 latin 子集 woff2，原样复制未修改字节。",
+  "families": [
+    {
+      "family": "Barlow Condensed",
+      "package": "@fontsource/barlow-condensed",
+      "version": "6.0.2",
+      "source": "https://registry.npmjs.org/@fontsource/barlow-condensed/-/barlow-condensed-6.0.2.tgz",
+      "license": "OFL-1.1",
+      "licenseFile": "LICENSE-BarlowCondensed.txt",
+      "weights": [
+        700,
+        800,
+        900
+      ]
+    },
+    {
+      "family": "JetBrains Mono",
+      "package": "@fontsource/jetbrains-mono",
+      "version": "6.0.2",
+      "source": "https://registry.npmjs.org/@fontsource/jetbrains-mono/-/jetbrains-mono-6.0.2.tgz",
+      "license": "OFL-1.1",
+      "licenseFile": "LICENSE-JetBrainsMono.txt",
+      "weights": [
+        400,
+        500,
+        700
+      ]
+    }
+  ],
+  "files": {
+    "LICENSE-BarlowCondensed.txt": {
+      "bytes": 4377,
+      "sha256": "186d750eb496a4c17a76385f82be6aea2ac1cf2de074a811d63786cf374ea73f"
+    },
+    "LICENSE-JetBrainsMono.txt": {
+      "bytes": 4399,
+      "sha256": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d"
+    },
+    "barlow-condensed-700.woff2": {
+      "bytes": 22388,
+      "sha256": "7b0a1a64379e090390b827e6ec2a31d8829e4cba228c5d779184edb73bad8edf"
+    },
+    "barlow-condensed-800.woff2": {
+      "bytes": 22408,
+      "sha256": "e8ee3a61435ee260d4ec2e5f547259843bb82d4834c35d637bd791a0b19071e6"
+    },
+    "barlow-condensed-900.woff2": {
+      "bytes": 21932,
+      "sha256": "7f43a5241d62e249b9c9cdf6da41a46d61b7f3a6765d8563e95a3588d6a01b09"
+    },
+    "jetbrains-mono-400.woff2": {
+      "bytes": 20312,
+      "sha256": "bec5cb12f6f0ef6b7c4c3629e16c110d5fd5b5a222ad4f7c2af968aa5b21e2e5"
+    },
+    "jetbrains-mono-500.woff2": {
+      "bytes": 20988,
+      "sha256": "08a7462d19c39962b6150b98459eb10247a929b2e9feb917447da741a04205bc"
+    },
+    "jetbrains-mono-700.woff2": {
+      "bytes": 21044,
+      "sha256": "7e2dccc348710f35bc0e0b9396c409bf11a089db8cb3d243e58935860e838a07"
+    }
+  }
+}

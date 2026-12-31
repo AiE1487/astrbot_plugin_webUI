@@ -1,8 +1,8 @@
 {
   "metadata": {
-    "display_name": "Tavern-style Chat WebUI",
-    "short_desc": "A SillyTavern-style chat WebUI for AstrBot: dual entry, streaming replies, persona picker.",
-    "desc": "Provides a SillyTavern-style chat view inside AstrBot WebUI with persona selection, streaming replies, reasoning & tool-call display and attachments, via an embedded Plugin View and a standalone port page. Talks to the provider directly and manages personas/history itself."
+    "display_name": "Clinical Paper Chat WebUI",
+    "short_desc": "A clinical Swiss-paper-style chat WebUI for AstrBot: dual entry, streaming replies, local LaTeX math rendering, user-side segmented sending.",
+    "desc": "Provides a clinical Swiss-paper-style chat view inside AstrBot WebUI with light-paper default / dark / follow-host themes, persona selection, streaming replies, reasoning & tool-call display, offline LaTeX math rendering (KaTeX + mhchem, no network needed), user-side segmented sending, attachments, and live push of proactive messages from other plugins, via an embedded Plugin View and a standalone port page with a shared session pool."
   },
   "config": {
     "standalone_enabled": {
@@ -86,6 +86,7 @@
       "msg.reasoningDone": "Reasoning complete",
       "msg.stopped": "Stopped",
       "msg.failed": "Generation failed",
+      "msg.mathError": "Formula render failed",
       "msg.usage": "TOKENS {out}/{total}",
       "msg.sources": "SOURCES · Sources",
       "msg.refMissing": "No matching search source",
@@ -98,6 +99,8 @@
       "tools.done": "DONE",
       "tools.failed": "FAILED",
       "composer.placeholder": "Type a message; Enter to send, Shift+Enter for newline",
+      "composer.placeholderShort": "Type a message…",
+      "composer.scrollBottom": "Scroll to bottom",
       "composer.send": "Send",
       "composer.stop": "Stop",
       "composer.attach": "Add attachments",
@@ -127,6 +130,7 @@
       "error.streamUnavailable": "Streaming unavailable",
       "error.subscribeGone": "Generation stream not found or expired",
       "error.pollTimeout": "Timed out waiting for the reply; it may still be generating — refresh later",
+      "error.segmentsTooLarge": "Too much merged content: at most 50 segments and 100000 characters in total",
       "error.transportUnavailable": "Failed to load. Please refresh and try again.",
       "error.refresh": "Refresh & retry",
       "login.title": "Standalone access",
@@ -161,7 +165,19 @@
       "settings.compact": "Compact mode",
       "settings.showTimestamps": "Show timestamps",
       "settings.showUsage": "Show TOKENS usage",
-      "settings.showReasoningDefault": "Expand reasoning by default"
+      "settings.showReasoningDefault": "Expand reasoning by default",
+      "brand.sub": "ASTRBOT // PLUGIN VIEW",
+      "loading.version": "VERSION",
+      "topbar.persona": "PERSONA",
+      "empty.watermark": "DIALOGUE",
+      "msg.segment": "SEG {index}/{total}",
+      "theme.toggle": "Toggle theme",
+      "theme.light": "Light paper",
+      "theme.dark": "Dark instrument",
+      "theme.auto": "Follow host",
+      "settings.section.theme": "Theme",
+      "settings.theme": "Theme",
+      "settings.themeHint": "Light paper is the default; Dark instrument suits low light; Follow host mirrors the host's light/dark state."
     }
   }
 }

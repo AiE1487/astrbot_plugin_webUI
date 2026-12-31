@@ -60,6 +60,7 @@ from . import (
     pipeline_bridge,
     sse,
     uistore,
+    user_segments,
     watch_service,
 )
 
@@ -332,11 +333,16 @@ async def handle_history(plugin: Star, cid: str):
 
 @_endpoint
 async def handle_send(plugin: Star):
-    """POST send —— body {cid, text, file_ids[]} -> {gen_id}（恒 200；校验失败 4xx）。
+    """POST send —— body {cid, text, file_ids[], segments?[]} -> {gen_id}（恒 200；校验失败 4xx）。
 
     409 两种：同会话生成中 session_busy / 全局并发满 concurrency_limit；
-    会话不存在 404；未知/非法 file_ids -> 400。附件按索引解析为媒体 parts
-    （attachment_id 交宿主管道解析，v0.2 起文本附件同样作为 file part）。
+    会话不存在 404；未知/非法 file_ids -> 400；非法 segments -> 400
+    invalid_segments。附件按索引解析为媒体 parts（attachment_id 交宿主管道
+    解析，v0.2 起文本附件同样作为 file part）。
+
+    segments（v0.6.1 用户侧分段）：显式段边界数组；校验通过且规范化后 >=2 段
+    时以 ``"\\n".join(segments)`` 为权威正文（忽略不一致的 body.text），
+    不足 2 段则沿用原 body.text 逻辑。所有校验先于生成任务登记与写库。
     """
     body = await _json_body()
     cid = body.get("cid")
@@ -350,6 +356,14 @@ async def handle_send(plugin: Star):
     file_ids = body.get("file_ids") or []
     if not isinstance(file_ids, list):
         raise chat_service.SendRejected(400, "invalid_request", "file_ids 必须为数组")
+    # 用户侧分段元数据：存在且非 None 时必须合法（类型/条数/长度上限），
+    # 非法值在写库、入队与 _GENERATIONS 占位之前就被 400 拒绝
+    try:
+        segments = user_segments.effective_user_segments(body.get("segments"))
+    except user_segments.InvalidSegmentsError as exc:
+        raise chat_service.SendRejected(400, "invalid_segments", str(exc)) from exc
+    if segments is not None:
+        text = user_segments.canonical_segment_text(segments)
     if not text.strip() and not file_ids:
         raise chat_service.SendRejected(
             400, "invalid_request", "text 与 file_ids 至少其一非空"
@@ -389,6 +403,7 @@ async def handle_send(plugin: Star):
         plugin, cid.strip(), text,
         media_parts=media_parts,
         attachment_metas=metas or None,
+        segments=segments,
     )
     for file_id in resolved_ids:  # 引用绑定（失败不阻断：孤儿清理只清未引用附件）
         try:
