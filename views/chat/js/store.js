@@ -45,6 +45,7 @@ import { safeStorage } from "./bridge-client.js";
 import { createStreamManager, createWatchManager } from "./sse.js";
 import { normalizeThemeMode } from "./theme.js";
 import { toast } from "./components/panels.js";
+import { plainExcerpt } from "./excerpt.js";
 
 const KEY_CURRENT_CID = "webui.currentCid";
 const KEY_ACTIVE_GENS = "webui.activeGens";
@@ -53,24 +54,110 @@ const KEY_UI_SETTINGS = "webui.uiSettings";
 /** UI 设置宿主侧同步防抖（快速连点开关只发最后一帧全量）。 */
 const UI_SETTINGS_SYNC_DEBOUNCE_MS = 400;
 
+/** UI 设置迁移版本：<2 为社交改版前的旧数据（showAvatars 旧默认 false 整键忽略）。 */
+const UI_SETTINGS_REVISION = 2;
+
 /** 用户分段上限（与后端 core/user_segments.py MAX_SEGMENTS / MAX_SEGMENT_CHARS /
  *  MAX_TOTAL_CHARS 对齐）：发送前校验，避免先渲染 N 段乐观气泡再被 400 回滚 */
 const MAX_SEGMENTS = 50;
 const MAX_SEGMENT_CHARS = 100000;
 const MAX_TOTAL_CHARS = 100000;
 
-/** UI 自定义默认值（W6/W7）：头像默认隐藏，布局/组件按原始设计。 */
+/** 会话摘要最大长度（与后端 uistore.EXCERPT_MAX_CHARS / 契约「前 80 字」一致）。 */
+const EXCERPT_MAX_CHARS = 80;
+
+/** 本地阅读游标最多保留条目数（防 uiSettings 无限膨胀）。 */
+const READ_CURSORS_MAX_ENTRIES = 300;
+
+/** UI 自定义默认值（社交改版）：头像默认显示，AI 全局统一徽标。 */
 const UI_SETTINGS_DEFAULTS = {
-  showAvatars: false,        // 消息头像（默认不显示）
+  showAvatars: true,         // 消息头像（社交模式默认开启）
   avatarUser: "",            // 用户头像 data URL（空 = 图标兜底）
-  avatarAssistant: "",       // AI（人格）头像 data URL（空 = 人格名首字徽标）
+  avatarAssistant: "",       // AI 全局头像 data URL（空 = 统一几何徽标）
   showTimestamps: true,      // meta 行时间戳
   showUsage: true,           // TOKENS 用量脚注
   showReasoningDefault: false, // 思考内容默认展开（初值取宿主配置）
   flowWidth: "normal",       // 消息流宽度：normal(880) | wide(1080) | full(100%)
   compact: false,            // 紧凑模式（更小间距/内边距）
-  themeMode: "light",        // 主题：light（浅色纸面）| dark（深色仪器）| auto（跟随宿主）
+  themeMode: "light",        // 主题：light | dark | breach（黑化档案）| auto（跟随宿主）
+  uiSettingsRevision: UI_SETTINGS_REVISION, // 迁移标记（缺省=旧数据）
+  readCursors: {},           // { [cid]: ISO8601 } 本地阅读游标（后端游标兜底/离线立即清零）
+  pinnedCids: [],            // string[] 置顶会话 cid
 };
+
+/**
+ * 把任意文本清洗为单行纯文本摘要（剥离 Markdown/LaTeX 标记、折叠空白、截断）。
+ * @param {any} text
+ * @param {number} [limit]
+ * @returns {string}
+ */
+function previewOf(text, limit = EXCERPT_MAX_CHARS) {
+  return plainExcerpt(text, limit);
+}
+
+/**
+ * 清洗本地阅读游标：仅保留 string → 非空 string；按时间倒序截断。
+ * @param {any} value
+ * @returns {Record<string, string>}
+ */
+function sanitizeReadCursors(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const entries = [];
+  for (const [cid, ts] of Object.entries(value)) {
+    if (typeof cid !== "string" || !cid) continue;
+    if (typeof ts !== "string" || !ts) continue;
+    entries.push([cid, ts]);
+  }
+  entries.sort((a, b) => (Date.parse(b[1]) || 0) - (Date.parse(a[1]) || 0));
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [cid, ts] of entries.slice(0, READ_CURSORS_MAX_ENTRIES)) out[cid] = ts;
+  return out;
+}
+
+/**
+ * UI 设置迁移（local/远端统一入口）。
+ * 旧数据（uiSettingsRevision < 2）的 showAvatars 是旧默认 false，整键忽略并显式
+ * 写回社交默认 true（不得 delete——删除会让消费点 Boolean(undefined) 得 false，
+ * 全新安装 src={} 同样走迁移分支，必须得到 true）。
+ * @param {any} raw
+ * @returns {Record<string, any>}
+ */
+function migrateUiSettings(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const legacy = !(Number(src.uiSettingsRevision) >= 2);
+  const merged = { ...UI_SETTINGS_DEFAULTS, ...src };
+  if (legacy) merged.showAvatars = UI_SETTINGS_DEFAULTS.showAvatars; // === true
+  merged.uiSettingsRevision = UI_SETTINGS_REVISION;
+  merged.showAvatars = merged.showAvatars === true;
+  merged.readCursors = sanitizeReadCursors(src.readCursors);
+  merged.pinnedCids = Array.isArray(src.pinnedCids)
+    ? src.pinnedCids.filter((item) => typeof item === "string")
+    : [];
+  merged.themeMode = normalizeThemeMode(merged.themeMode);
+  merged.flowWidth = ["normal", "wide", "full"].includes(merged.flowWidth) ? merged.flowWidth : "normal";
+  return merged;
+}
+
+/**
+ * 合并远端 uiSettings（旧远端 showAvatars:false 为旧默认，整键忽略，不得把本地
+ * 已迁出的 true 覆盖回 false；新客户端保存的 uiSettingsRevision:2 显式关闭被尊重）。
+ * @param {Record<string, any>} local
+ * @param {any} remote
+ * @returns {{settings: Record<string, any>, migrated: boolean}}
+ */
+function mergeRemoteUiSettings(local, remote) {
+  const legacyRemote = !(Number(remote?.uiSettingsRevision) >= 2);
+  const cleaned = remote && typeof remote === "object" && !Array.isArray(remote) ? { ...remote } : {};
+  if (legacyRemote) {
+    delete cleaned.showAvatars;
+    delete cleaned.uiSettingsRevision;
+  }
+  const next = { ...local, ...cleaned };
+  const migrated = migrateUiSettings(next);
+  if (legacyRemote) migrated.showAvatars = true;
+  return { settings: migrated, migrated: legacyRemote };
+}
 
 /** @returns {string} */
 function localId() {
@@ -253,6 +340,16 @@ export function createStore({ api, transport, t }) {
    *  历史加载经 seedStatsFromHistory 恢复（常驻统计栏数据源）。 */
   /** @type {Map<string, Record<string, any>>} */
   const statsByCid = new Map();
+  /** 未读计数（本次运行累加，切到该会话/窗口可见即清零）。@type {Map<string, number>} */
+  const unreadByCid = new Map();
+  /** 本地会话活动时刻（incoming 主动消息/后台回复到达时刻；列表刷新时与服务端
+   *  updated_at 取较晚者，防旧后端/未追平窗口把刚置顶的会话打回旧位置）。
+   *  @type {Map<string, string>} */
+  const activityByCid = new Map();
+  /** 本地会话摘要（本次运行收到/发出的最新消息；优先于远端索引）。@type {Map<string, string>} */
+  const excerptByCid = new Map();
+  /** 会话列表加载进行中的 promise（ensureConversationsLoaded 复用）。@type {Promise<any>|null} */
+  let conversationsLoadPromise = null;
 
   const state = {
     mode: /** @type {string} */ (transport.mode),
@@ -272,6 +369,11 @@ export function createStore({ api, transport, t }) {
     streamingResponse: /** @type {boolean} */ (true), // GET config streaming_response（缺省/旧后端 → true）
     uiSettings: { ...UI_SETTINGS_DEFAULTS },
     lastError: /** @type {{kind: string, message: string}|null} */ (null),
+    // 社交骨架状态（不持久化）
+    profileOpen: false, // 右侧资料抽屉开合
+    quotePreview: /** @type {{text: string, role?: string, sender?: string, msgId?: string}|null} */ (null),
+    bootLoading: false, // 启动超时后数据仍在后台装载（顶栏下方提示横幅）
+    conversationsLoaded: false, // 会话列表是否已成功装载（人格切换守卫）
   };
 
   // 配置提示项（show_reasoning_default）：bridge context 若携带 config 则采用
@@ -284,18 +386,22 @@ export function createStore({ api, transport, t }) {
     /* 保持默认 */
   }
 
-  // UI 自定义（W6/W7）：默认 ← 宿主配置 ← 用户设置（持久于 safeStorage）
+  // UI 自定义（W6/W7）：默认 ← 宿主配置 ← 用户设置（持久于 safeStorage），统一走迁移
+  let localSettingsLegacy = true;
   try {
     const storedSettings = safeStorage.getJson(KEY_UI_SETTINGS);
-    state.uiSettings = {
-      ...UI_SETTINGS_DEFAULTS,
+    const stored = storedSettings && typeof storedSettings === "object" && !Array.isArray(storedSettings)
+      ? storedSettings
+      : {};
+    localSettingsLegacy = !(Number(stored.uiSettingsRevision) >= 2);
+    state.uiSettings = migrateUiSettings({
       showReasoningDefault: state.showReasoningDefault,
-      ...(storedSettings && typeof storedSettings === "object" ? storedSettings : {}),
-    };
-    state.uiSettings.themeMode = normalizeThemeMode(state.uiSettings.themeMode);
+      ...stored,
+    });
   } catch {
-    state.uiSettings = { ...UI_SETTINGS_DEFAULTS };
+    state.uiSettings = migrateUiSettings({ showReasoningDefault: state.showReasoningDefault });
   }
+  let uiSettingsNeedsWriteback = localSettingsLegacy;
 
   /* ── UI 设置宿主侧持久化（v0.3.1：跨设备/跨入口） ────────
      本地 safeStorage 仍是会话级兜底；宿主侧为权威持久层：
@@ -310,12 +416,19 @@ export function createStore({ api, transport, t }) {
     try {
       const remote = await api.getUiSettings();
       if (remote && !Array.isArray(remote)) {
-        state.uiSettings = { ...state.uiSettings, ...remote };
-        state.uiSettings.themeMode = normalizeThemeMode(state.uiSettings.themeMode);
+        const { settings, migrated } = mergeRemoteUiSettings(state.uiSettings, remote);
+        state.uiSettings = settings;
+        if (migrated) uiSettingsNeedsWriteback = true;
         emit("ui");
       }
     } catch {
       /* 旧版后端无此端点 → 沿用本地设置 */
+    }
+    // 旧数据迁移（本地或远端缺 revision）后回写宿主，避免每次启动重复迁移
+    if (uiSettingsNeedsWriteback) {
+      uiSettingsNeedsWriteback = false;
+      safeStorage.setJson(KEY_UI_SETTINGS, state.uiSettings);
+      scheduleUiSettingsSync();
     }
   }
 
@@ -623,6 +736,14 @@ export function createStore({ api, transport, t }) {
       }
     }
     state.bannerGone = false;
+    // 会话摘要/未读（social-ui-spec §6）：终态落定后更新该会话摘要；用户切走时
+    // 后台生成完成 → 累加未读，当前可见会话 → 视为已读并刷新阅读游标
+    const finalText = terminalType === "done" && hasSegments && rowId
+      ? stream.segments.filter(Boolean).map((item) => String(item.text ?? "")).join("\n")
+      : String(message.text ?? "");
+    if (previewOf(finalText) || (Array.isArray(message.attachments) && message.attachments.length > 0)) {
+      noteConversationActivity(stream.cid, finalText, { incoming: true });
+    }
     emit("messages");
     emit("conversations"); // busy 解除 + updated_at 变化
     refreshConversationsSoon();
@@ -764,6 +885,10 @@ export function createStore({ api, transport, t }) {
     const raw = data.message;
     const cid = String(data.cid ?? "");
     if (!raw || typeof raw !== "object" || !cid) return;
+    // 会话摘要/未读：无论是否当前会话都计入活动（非当前会话累加未读并更新排序）
+    const hasContent = Boolean(previewOf(raw.text))
+      || (Array.isArray(raw.attachments) && raw.attachments.length > 0);
+    if (hasContent) noteConversationActivity(cid, raw.text, { incoming: true });
     refreshConversationsSoon();
     if (cid !== state.currentCid) return;
     const entry = ensureHistory(cid);
@@ -950,8 +1075,31 @@ export function createStore({ api, transport, t }) {
     emit("personas");
   }
 
+  /**
+   * 服务端会话项合并本地活动时刻：取「服务端 updated_at 与本地 incoming 时刻」
+   * 较晚者（后端口径已含索引 last_message_at，陈旧后端/mock 未追平时保留本地
+   * 较新时间；服务端追平即撤本地覆盖）。
+   * @param {any} convo
+   * @returns {any}
+   */
+  function withLocalActivity(convo) {
+    const cid = String(convo?.cid ?? "");
+    if (!cid) return convo;
+    const localAt = activityByCid.get(cid);
+    if (!localAt) return convo;
+    const serverAt = String(convo?.updated_at || "");
+    if ((Date.parse(localAt) || 0) > (Date.parse(serverAt) || 0)) {
+      return { ...convo, updated_at: localAt };
+    }
+    activityByCid.delete(cid); // 服务端已追平
+    return convo;
+  }
+
   async function loadConversations() {
-    state.conversations = await api.listConversations();
+    const serverList = await api.listConversations();
+    state.conversations = (Array.isArray(serverList) ? serverList : [])
+      .map(withLocalActivity)
+      .sort((a, b) => (Date.parse(b?.updated_at || "") || 0) - (Date.parse(a?.updated_at || "") || 0));
     // T2 后台回复兜底恢复：busy 项携带 gen_id（REST 契约）。本地无该 cid 的
     // 活跃 gen 且未订阅该 genId 时（关标签页/换浏览器后 sessionStorage 已丢），
     // 从列表 gen_id 重建活跃 gen；当前会话再重建流式占位与订阅（服务端全量重放）。
@@ -965,7 +1113,23 @@ export function createStore({ api, transport, t }) {
         restoreStream(convo.cid, genId);
       }
     }
+    state.conversationsLoaded = true;
     emit("conversations");
+  }
+
+  /**
+   * 确保会话列表已成功装载（人格切换守卫）：已加载立即 resolve；否则复用/发起一次
+   * loadConversations()（失败 rethrow 且不置 loaded，调用方绝不据此误建会话）。
+   * @returns {Promise<void>}
+   */
+  function ensureConversationsLoaded() {
+    if (state.conversationsLoaded) return Promise.resolve();
+    if (!conversationsLoadPromise) {
+      conversationsLoadPromise = loadConversations().finally(() => {
+        conversationsLoadPromise = null;
+      });
+    }
+    return conversationsLoadPromise.then(() => undefined);
   }
 
   let convoRefreshTimer = null;
@@ -997,15 +1161,255 @@ export function createStore({ api, transport, t }) {
     return state.personas.find((item) => item.id === personaId) || null;
   }
 
+  /* ── 社交状态：摘要 / 未读 / 置顶 / 抽屉 / 引用（topic: inbox / chrome / composer） ── */
+
+  /**
+   * 静默写入 UI 状态（不走 emit("ui")：避免触发 message.js renderAll 重建消息流）。
+   * 持久化 safeStorage + 防抖同步宿主侧（与 updateUiSettings 同一写回链路）。
+   * @param {Record<string, any>} patch
+   * @param {"inbox"|"chrome"|"composer"} [topic]
+   */
+  function updateUiStateSilently(patch, topic = "inbox") {
+    state.uiSettings = { ...state.uiSettings, ...(patch || {}) };
+    safeStorage.setJson(KEY_UI_SETTINGS, state.uiSettings);
+    scheduleUiSettingsSync();
+    emit(topic);
+  }
+
+  /**
+   * 某会话的最新阅读游标：本地 uiSettings.readCursors 与后端项 last_read_at 取较晚者。
+   * @param {string} cid @returns {string}
+   */
+  function latestCursorOf(cid) {
+    const local = String(state.uiSettings?.readCursors?.[cid] || "");
+    const remote = String(conversationOf(cid)?.last_read_at || "");
+    const candidates = [local, remote].filter(Boolean);
+    if (candidates.length === 0) return "";
+    candidates.sort((a, b) => (Date.parse(b) || 0) - (Date.parse(a) || 0));
+    return candidates[0];
+  }
+
+  /**
+   * 未读角标数：当前会话恒 0；本次运行累加计数优先；否则按「阅读游标早于
+   * updated_at」派生 1（旧数据 last_read_at 缺省=updated_at，不会误标未读）。
+   * updated_at 为后端会话活动时刻（宿主 updated_at ∪ 索引 last_message_at），
+   * 因此刷新/新标签重开后主动消息未读仍可派生。
+   * @param {string} cid @returns {number}
+   */
+  function unreadOf(cid) {
+    if (!cid || cid === state.currentCid) return 0;
+    const count = unreadByCid.get(cid) ?? 0;
+    if (count > 0) return count;
+    const convo = conversationOf(cid);
+    if (!convo) return 0;
+    const cursor = latestCursorOf(cid);
+    const updated = String(convo.updated_at || "");
+    const c = Date.parse(cursor);
+    const u = Date.parse(updated);
+    if (cursor && updated && Number.isFinite(c) && Number.isFinite(u) && c < u) return 1;
+    return 0;
+  }
+
+  /**
+   * 会话摘要回退链：本地最新活动 → 后端列表 last_excerpt → 已加载历史最后一条
+   * 非空文本 → ""（侧栏据空值回退人格名文案，不报错）。
+   * @param {string} cid @returns {string}
+   */
+  function excerptOf(cid) {
+    if (!cid) return "";
+    const local = excerptByCid.get(cid);
+    if (local) return local;
+    const remote = previewOf(conversationOf(cid)?.last_excerpt);
+    if (remote) return remote;
+    const messages = histories.get(cid)?.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const excerpt = previewOf(messages[i]?.text);
+      if (excerpt) return excerpt;
+    }
+    return "";
+  }
+
+  /**
+   * 置顶优先的会话排序（不修改 state.conversations 顺序）：置顶集合在前，其余按
+   * updated_at 降序；列表渲染只读它，原始顺序保持供既有逻辑使用。
+   * @returns {any[]}
+   */
+  function pinnedSortedConversations() {
+    const pinned = new Set(Array.isArray(state.uiSettings?.pinnedCids) ? state.uiSettings.pinnedCids : []);
+    return [...state.conversations].sort((a, b) => {
+      const ap = pinned.has(a?.cid);
+      const bp = pinned.has(b?.cid);
+      if (ap !== bp) return ap ? -1 : 1;
+      return (Date.parse(b?.updated_at || "") || 0) - (Date.parse(a?.updated_at || "") || 0);
+    });
+  }
+
+  /**
+   * 切换某会话置顶状态（silent：只 emit "inbox"，不重建消息流）。
+   * @param {string} cid @returns {boolean} 切换后的置顶状态
+   */
+  function togglePinned(cid) {
+    if (!cid) return false;
+    const list = Array.isArray(state.uiSettings?.pinnedCids) ? state.uiSettings.pinnedCids : [];
+    const exists = list.includes(cid);
+    const next = exists ? list.filter((item) => item !== cid) : [...list, cid];
+    updateUiStateSilently({ pinnedCids: next }, "inbox");
+    return !exists;
+  }
+
+  /**
+   * 标记某会话已读：清本地未读计数 + 写本地阅读游标（立即清零派生未读）+ 通知
+   * 后端 POST conversations/<cid>/read（新后端会话项含 last_read_at 才调用；旧后端/
+   * 旧 mock 跳过，避免 404 噪声；失败静默由本地游标兜底）。
+   * @param {string} cid
+   */
+  function markConversationRead(cid) {
+    if (!cid) return;
+    const hadUnread = (unreadByCid.get(cid) ?? 0) > 0;
+    if (hadUnread) unreadByCid.delete(cid);
+    const convo = conversationOf(cid);
+    const now = new Date().toISOString();
+    const cursor = latestCursorOf(cid);
+    const updatedAt = String(convo?.updated_at || "");
+    const needsCursor = hadUnread
+      || !cursor
+      || (updatedAt && (Date.parse(cursor) || 0) < (Date.parse(updatedAt) || 0));
+    if (needsCursor) {
+      const readCursors = sanitizeReadCursors({ ...(state.uiSettings?.readCursors || {}), [cid]: now });
+      updateUiStateSilently({ readCursors }, "inbox");
+    }
+    const backendIndexed = Boolean(convo) && Object.prototype.hasOwnProperty.call(convo, "last_read_at");
+    if (!backendIndexed || typeof api.markConversationRead !== "function") return;
+    api.markConversationRead(cid, now).then((result) => {
+      const item = result?.conversation;
+      if (!item || typeof item !== "object") return;
+      const serverUpdated = String(item.updated_at || "");
+      // 服务端在本轮已读落盘前又推进了活动时刻（如刚收到的回复）：视为同时已读
+      // （否则刷新后「游标 < updated_at」会把自己正在看的会话误判未读）
+      if (serverUpdated && (Date.parse(serverUpdated) || 0) > (Date.parse(latestCursorOf(cid)) || 0)) {
+        const readCursors = sanitizeReadCursors({ ...(state.uiSettings?.readCursors || {}), [cid]: serverUpdated });
+        updateUiStateSilently({ readCursors }, "inbox");
+      }
+      state.conversations = state.conversations.map((entry) => (
+        entry.cid === cid
+          ? {
+              ...entry,
+              updated_at: (Date.parse(serverUpdated) || 0) > (Date.parse(entry.updated_at || "") || 0)
+                ? serverUpdated
+                : entry.updated_at,
+              last_read_at: String(item.last_read_at || entry.last_read_at || ""),
+              last_excerpt: item.last_excerpt === undefined
+                ? entry.last_excerpt
+                : String(item.last_excerpt ?? ""),
+            }
+          : entry
+      ));
+      emit("inbox");
+    }).catch(() => {
+      /* 旧后端/网络失败：本地游标兜底，静默 */
+    });
+  }
+
+  /** 当前会话标为已读（窗口重新可见 / 聚焦时调用；只触发 inbox 不重建消息流）。 */
+  function markCurrentRead() {
+    if (state.currentCid) markConversationRead(state.currentCid);
+  }
+
+  /**
+   * 会话活动统一入口：更新摘要；incoming 时更新 updated_at 与排序；当前可见会话
+   * 立即已读，非当前会话累加未读（发自己消息 incoming=false 只更新摘要不累加）。
+   * @param {string} cid @param {any} text
+   * @param {{incoming?: boolean}} [options]
+   */
+  function noteConversationActivity(cid, text, { incoming = false } = {}) {
+    if (!cid) return;
+    const excerpt = previewOf(text);
+    if (excerpt) excerptByCid.set(cid, excerpt);
+    const convo = conversationOf(cid);
+    if (incoming) {
+      const nowIso = new Date().toISOString();
+      // 记本地活动时刻：随后的列表刷新（600ms 防抖）据此保留较新的 updated_at
+      activityByCid.set(cid, nowIso);
+      if (convo) {
+        state.conversations = state.conversations
+          .map((item) => (item.cid === cid ? { ...item, updated_at: nowIso } : item))
+          .sort((a, b) => (Date.parse(b?.updated_at || "") || 0) - (Date.parse(a?.updated_at || "") || 0));
+      }
+    }
+    const viewingNow = cid === state.currentCid
+      && typeof document !== "undefined"
+      && !document.hidden;
+    if (incoming) {
+      if (viewingNow) {
+        markConversationRead(cid);
+      } else {
+        unreadByCid.set(cid, (unreadByCid.get(cid) ?? 0) + 1);
+        emit("inbox");
+      }
+    } else {
+      emit("inbox");
+    }
+  }
+
+  /**
+   * 资料抽屉开合（chrome topic：不重建消息流、不重播消息动画）。
+   * @param {boolean} open
+   */
+  function setProfileOpen(open) {
+    const next = Boolean(open);
+    if (state.profileOpen === next) return;
+    state.profileOpen = next;
+    emit("chrome");
+  }
+
+  /**
+   * 设置引用草稿（消息操作条「引用」→ 输入区引用预览条）。
+   * @param {{text: string, role?: string, sender?: string, msgId?: string}|null} payload
+   */
+  function setQuotePreview(payload) {
+    if (!payload || !String(payload.text ?? "").trim()) {
+      clearQuotePreview();
+      return;
+    }
+    state.quotePreview = {
+      text: String(payload.text ?? ""),
+      role: payload.role === "user" ? "user" : "assistant",
+      sender: String(payload.sender ?? ""),
+      msgId: String(payload.msgId ?? ""),
+    };
+    emit("composer");
+  }
+
+  /** 清空引用草稿（composer topic）。 */
+  function clearQuotePreview() {
+    if (!state.quotePreview) return;
+    state.quotePreview = null;
+    emit("composer");
+  }
+
+  /**
+   * 启动超时后数据仍在后台装载时置真（chrome topic → 顶栏下方提示横幅）。
+   * @param {boolean} value
+   */
+  function setBootLoading(value) {
+    const next = Boolean(value);
+    if (state.bootLoading === next) return;
+    state.bootLoading = next;
+    emit("chrome");
+  }
+
   /** @param {string} cid */
   async function switchConversation(cid) {
     if (state.currentCid === cid) return;
+    // 切换会话清空待发送引用草稿（引用只属于一次发送，不跨会话残留）
+    if (state.quotePreview) clearQuotePreview();
     state.currentCid = cid;
     safeStorage.set(KEY_CURRENT_CID, cid);
     state.switchTick += 1;
     state.bannerGone = false;
     emit("ui");
     emit("messages");
+    markConversationRead(cid); // 切到即清零未读并刷新阅读游标（inbox topic）
     const entry = ensureHistory(cid);
     if (!entry.loaded) {
       await loadHistory(cid);
@@ -1035,6 +1439,17 @@ export function createStore({ api, transport, t }) {
     }
     queuedByCid.delete(cid); // 合并队列随会话一并清空（T1）
     statsByCid.delete(cid); // 统计栏随会话一并清空（T4）
+    unreadByCid.delete(cid);
+    activityByCid.delete(cid);
+    excerptByCid.delete(cid);
+    // 置顶/本地阅读游标随会话一并清理（静默，不触发消息流重建）
+    const pinned = Array.isArray(state.uiSettings?.pinnedCids) ? state.uiSettings.pinnedCids : [];
+    const readCursors = { ...(state.uiSettings?.readCursors || {}) };
+    if (pinned.includes(cid) || cid in readCursors) {
+      delete readCursors[cid];
+      updateUiStateSilently({ pinnedCids: pinned.filter((item) => item !== cid), readCursors }, "inbox");
+    }
+    if (state.quotePreview) clearQuotePreview(); // 引用草稿简单起见一律清空
     await api.deleteConversation(cid);
     histories.delete(cid);
     await loadConversations();
@@ -1154,6 +1569,8 @@ export function createStore({ api, transport, t }) {
     const entry = ensureHistory(cid);
     entry.messages.push(userMessage);
     emit("messages");
+    // 会话摘要即时更新（自己发送只更新摘要与排序，不累加未读）
+    noteConversationActivity(cid, fullText, { incoming: false });
 
     // 乐观气泡回滚：api.send 抛错时把刚 push 的用户气泡从历史移除再上抛——
     // composer 失败分支保留合并队列供重试，不回滚会在重试成功后出现重复气泡。
@@ -1423,23 +1840,39 @@ export function createStore({ api, transport, t }) {
     loadHistory,
     loadPersonas,
     loadConversations,
-    loadInitial: async () => {
+    loadInitial: async ({ onStage } = {}) => {
+      /** 阶段进度回调（加载屏真实里程碑驱动；回调异常不影响启动） */
+      const stage = (name, pct) => {
+        try {
+          onStage?.(name, pct);
+        } catch {
+          /* 忽略回调异常 */
+        }
+      };
       loadActiveGens();
       // 宿主侧 UI 设置（含头像）、展示配置与人格/会话并行拉取；首条消息渲染前完成合并
       const remoteSettingsTask = pullRemoteUiSettings();
       const remoteConfigTask = pullRemoteConfig();
+      stage("personas", 40);
       await loadPersonas();
-      await loadConversations();
+      stage("conversations", 60);
+      await ensureConversationsLoaded();
+      stage("settings", 72);
       await Promise.all([remoteSettingsTask, remoteConfigTask]);
       // 恢复上次会话，否则取最新一条
       const stored = safeStorage.get(KEY_CURRENT_CID);
       const initial = (stored && state.conversations.some((item) => item.cid === stored))
         ? stored
         : state.conversations[0]?.cid ?? null;
-      if (initial) await switchConversation(initial);
+      if (initial) {
+        stage("history", 82);
+        await switchConversation(initial);
+      }
       // 主动消息实时上屏（v0.5.0 条目4）：一条 watch 连接收全部会话（幂等；
       // 登录后 loadData 会再次进入 loadInitial，ensure 自身短路）
+      stage("watch", 94);
       ensureWatch();
+      stage("ready", 100);
     },
     switchConversation,
     createConversation,
@@ -1447,6 +1880,18 @@ export function createStore({ api, transport, t }) {
     isBusy,
     conversationOf,
     personaOf,
+    ensureConversationsLoaded,
+    pinnedSortedConversations,
+    togglePinned,
+    unreadOf,
+    excerptOf,
+    markConversationRead,
+    markCurrentRead,
+    noteConversationActivity,
+    setProfileOpen,
+    setQuotePreview,
+    clearQuotePreview,
+    setBootLoading,
     sendMessage,
     stopGeneration,
     queueMessage,

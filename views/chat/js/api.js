@@ -114,12 +114,34 @@ export function createApi(transport) {
   }
 
   /**
-   * GET conversations → {"conversations":[{cid,title,persona_id,updated_at,busy}]}
+   * GET conversations → {"conversations":[{cid,title,persona_id,updated_at,
+   * last_excerpt,last_read_at,busy,gen_id,legacy?}]}。
+   * last_excerpt/last_read_at 为后端会话索引字段（旧后端缺省时前端优雅回退）。
    */
   async function listConversations() {
     try {
       const data = await transport.apiGet("conversations", {});
       return Array.isArray(data?.conversations) ? data.conversations : [];
+    } catch (error) {
+      throw normalizeError(error);
+    }
+  }
+
+  /**
+   * POST conversations/<cid>/read {read_at?} → {ok, conversation}
+   * 标记会话已读（后端更新阅读游标并返回更新后的会话摘要项）。
+   * @param {string} cid
+   * @param {string} [readAt] 可选 ISO8601 游标时刻；缺省服务器当前时刻
+   */
+  async function markConversationRead(cid, readAt) {
+    try {
+      const body = {};
+      if (readAt) body.read_at = readAt;
+      const data = await transport.apiPost(`conversations/${encodeURIComponent(cid)}/read`, body);
+      return {
+        ok: Boolean(data?.ok),
+        conversation: data?.conversation && typeof data.conversation === "object" ? data.conversation : null,
+      };
     } catch (error) {
       throw normalizeError(error);
     }
@@ -260,6 +282,8 @@ export function createApi(transport) {
    * GET ui/settings → {settings} —— 宿主侧持久化的界面设置（头像字段由
    * User_head/LLM_head.png 回填 data URL）。旧版后端无此端点时抛
    * ApiError(404)，调用方按「沿用本地设置」降级处理。
+   * 会话摘要与阅读游标不经此端点：随 GET conversations 项字段
+   * （last_excerpt/last_read_at）下发，已读经 POST conversations/<cid>/read 落盘。
    * @returns {Promise<Record<string, any> | null>}
    */
   async function getUiSettings() {
@@ -307,6 +331,7 @@ export function createApi(transport) {
     health,
     listPersonas,
     listConversations,
+    markConversationRead,
     createConversation,
     deleteConversation,
     getHistory,

@@ -112,6 +112,26 @@ async function compressImage(file) {
   }
 }
 
+/** 引用块最大字符数（超出截断加省略号，避免单段引用过长）。 */
+const QUOTE_MAX_CHARS = 600;
+/** 引用预览条展示截断长度。 */
+const QUOTE_PREVIEW_CHARS = 160;
+
+/**
+ * 规则 Q：把引用消息摘要构造成纯文本引用块（一段以 "> " 开头、允许内部换行的段）。
+ * 发送时作为 orderedSegments 的第一段参与分段合并，后端 user_segments 仅做
+ * strip + 保留段内换行，不新增任何后端字段。
+ * @param {string} text
+ * @returns {string}
+ */
+function buildQuoteBlock(text) {
+  let raw = String(text ?? "").replace(/\r\n/g, "\n").trim();
+  if (raw.length > QUOTE_MAX_CHARS) raw = `${raw.slice(0, QUOTE_MAX_CHARS)}…`;
+  const lines = raw.split("\n");
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+  return lines.map((line) => `> ${line}`).join("\n");
+}
+
 /**
  * @param {{
  *   root: HTMLElement,       // #composer
@@ -123,8 +143,8 @@ async function compressImage(file) {
 export function createComposer({ root, store, api, t }) {
   const inner = el("div", { class: "composer-inner" });
 
-  /* ── 附件预览条 ─────────────────────────────────────── */
-  /** @type {Map<string, {meta?: any, file?: File, uploading: boolean, chip: HTMLElement, metaNode: HTMLElement, infoNode: HTMLElement, progressNode: HTMLElement | null, fillNode: HTMLElement | null}>} */
+  /* ── 附件标本托盘 ───────────────────────────────────── */
+  /** @type {Map<string, {meta?: any, file?: File, uploading: boolean, chip: HTMLElement, indexNode: HTMLElement | null, metaNode: HTMLElement, infoNode: HTMLElement, progressNode: HTMLElement | null, fillNode: HTMLElement | null}>} */
   const pending = new Map();
   const previewBar = el("div", { class: "attach-preview", "aria-label": "attachments" });
 
@@ -132,8 +152,59 @@ export function createComposer({ root, store, api, t }) {
   // 命中率为累计口径（store.statsBarOf 聚合，v0.4.3）；常驻，无数据 "--" 占位
   const statsBar = el("div", { class: "stats-bar" });
 
+  /* ── 引用预览条（规则 Q：纯文本引用，不新增后端字段） ── */
+
+  const quoteKicker = el("span", { class: "quote-kicker" });
+  const quoteText = el("span", { class: "quote-text" });
+  const quoteClose = el("button", {
+    class: "quote-close",
+    type: "button",
+    "data-testid": "quote-close",
+    "aria-label": t("composer.quoteRemove", "取消引用"),
+    title: t("composer.quoteRemove", "取消引用"),
+    onclick: () => store.clearQuotePreview?.(),
+  }, icon("close", { size: 11 }));
+  const quoteBar = el("div", { class: "quote-bar", "data-testid": "quote-bar", hidden: true },
+    quoteKicker,
+    quoteText,
+    quoteClose,
+  );
+
   function refreshPreviewBar() {
     previewBar.classList.toggle("has-items", pending.size > 0);
+  }
+
+  /** 标本编号重排（删除/新增后按当前 pending 顺序重写 .ap-index）。 */
+  function refreshSpecimenIndexes() {
+    Array.from(previewBar.children).forEach((child, index) => {
+      const indexNode = child.querySelector(".ap-index");
+      if (indexNode) {
+        indexNode.textContent = t("composer.specimenNo", "NO.{index}")
+          .replace("{index}", String(index + 1).padStart(2, "0"));
+      }
+    });
+  }
+
+  /** 渲染引用预览条（store.state.quotePreview）。 */
+  function renderQuoteBar() {
+    const quote = store.state.quotePreview;
+    if (!quote || !String(quote.text ?? "").trim()) {
+      quoteBar.hidden = true;
+      quoteKicker.textContent = "";
+      quoteText.textContent = "";
+      quoteText.removeAttribute("title");
+      return;
+    }
+    const raw = String(quote.text ?? "");
+    const collapsed = raw.replace(/\s+/g, " ").trim();
+    const preview = collapsed.length > QUOTE_PREVIEW_CHARS
+      ? `${collapsed.slice(0, QUOTE_PREVIEW_CHARS)}…`
+      : collapsed;
+    const kicker = t("composer.quoteKicker", "引用");
+    quoteKicker.textContent = quote.sender ? `${kicker} · ${quote.sender}` : kicker;
+    quoteText.textContent = preview;
+    quoteText.setAttribute("title", raw);
+    quoteBar.hidden = false;
   }
 
   /**
@@ -155,11 +226,13 @@ export function createComposer({ root, store, api, t }) {
     if (!item) return;
     item.chip.remove();
     pending.delete(key);
+    refreshSpecimenIndexes();
     refreshPreviewBar();
     updateButtons();
   }
 
   /**
+   * 标本切片卡（方角卡 + mono 编号 NO.xx + 缩略/图标 + 信息 + 进度槽 + 移除）。
    * @param {string} key
    * @param {{file?: File, meta?: any}} data
    */
@@ -171,7 +244,11 @@ export function createComposer({ root, store, api, t }) {
       el("span", { class: "ap-meta" }),
     );
     const metaNode = /** @type {HTMLElement} */ (infoNode.querySelector(".ap-meta"));
-    const chip = el("div", { class: "ap-chip" });
+    // 上传进度模式：standalone（XHR 真进度）待定态；bridge/fallback 协议无进度事件 → 不定态
+    const progressMode = store.state.mode === "standalone" ? "determinate-pending" : "indeterminate";
+    const chip = el("div", { class: "ap-chip", "data-progress-mode": progressMode });
+    const indexNode = el("span", { class: "ap-index" });
+    chip.appendChild(indexNode);
     if (meta?.kind === "image" && meta.preview) {
       chip.appendChild(buildThumbImg(meta));
     } else {
@@ -179,9 +256,11 @@ export function createComposer({ root, store, api, t }) {
         icon(isImage ? "image" : "fileText", { size: 20 })));
     }
     chip.appendChild(infoNode);
-    // 上传进度条（M3 要点：上传进度；无确定进度时为不确定态滑动条）
-    const progressNode = el("div", { class: "ap-progress is-indeterminate" },
-      el("div", { class: "ap-progress-fill" }));
+    // 上传进度槽：只有真实 onProgress（standalone）才切确定态；无回调保持不定态扫光
+    const progressNode = el("div", {
+      class: "ap-progress is-indeterminate",
+      "data-progress-mode": progressMode,
+    }, el("div", { class: "ap-progress-fill" }));
     progressNode.style.display = uploading ? "" : "none";
     chip.appendChild(progressNode);
     const removeBtn = el("button", {
@@ -198,11 +277,13 @@ export function createComposer({ root, store, api, t }) {
       meta,
       uploading,
       chip,
+      indexNode,
       metaNode,
       infoNode,
       progressNode,
       fillNode: /** @type {HTMLElement} */ (progressNode.querySelector(".ap-progress-fill")),
     });
+    refreshSpecimenIndexes();
     refreshPreviewBar();
     return chip;
   }
@@ -221,25 +302,34 @@ export function createComposer({ root, store, api, t }) {
       const parts = [item.meta.mime || "", formatSize(Number(item.meta.size ?? 0))].filter(Boolean);
       item.metaNode.textContent = parts.join(" · ");
       if (item.meta.kind === "image" && item.meta.preview && !item.chip.querySelector("img")) {
-        // 换入缩略图时回收上传期占位图标，避免双框
+        // 换入缩略图时回收上传期占位图标，避免双框（保留 .ap-index 在首位）
         item.chip.querySelector(".ap-file-icon")?.remove();
-        item.chip.insertBefore(buildThumbImg(item.meta), item.chip.firstChild);
+        const thumb = buildThumbImg(item.meta);
+        const anchor = item.indexNode ?? item.chip.firstChild;
+        item.chip.insertBefore(thumb, anchor.nextSibling);
       }
+      item.chip.classList.add("is-done");
+      item.chip.removeAttribute("data-progress-mode");
       item.progressNode?.remove();
       item.progressNode = null;
     } else if (patch.error) {
       item.metaNode.textContent = t("error.sendFailed", "发送失败");
       item.metaNode.classList.add("is-error");
+      item.chip.classList.add("is-error");
       item.progressNode?.remove();
       item.progressNode = null;
     } else {
       const p = patch.progress;
       if (p && Number.isFinite(p.total) && p.total > 0) {
+        // 真实进度回调（仅 standalone XHR）：确定态宽度 + 百分比文案
         const pct = Math.max(0, Math.min(100, Math.round((p.loaded / p.total) * 100)));
         item.metaNode.textContent = t("composer.uploadProgress", "上传中 {pct}%").replace("{pct}", String(pct));
+        item.chip.setAttribute("data-progress-mode", "determinate");
+        item.progressNode?.setAttribute("data-progress-mode", "determinate");
         item.progressNode?.classList.remove("is-indeterminate");
         if (item.fillNode) item.fillNode.style.width = `${pct}%`;
       } else {
+        // 未收到真实进度：保持不定态（不显示伪造百分比）
         item.metaNode.textContent = t("composer.uploading", "上传中…");
         item.progressNode?.classList.add("is-indeterminate");
       }
@@ -546,14 +636,20 @@ export function createComposer({ root, store, api, t }) {
       .filter((item) => item.meta)
       .map((item) => /** @type {any} */ (item.meta));
     if (!text && attachments.length === 0 && queuedItems.length === 0) return;
-    // T1 合并发送 + v0.6.1 用户侧分段：按序收集队列各项文本与当前输入（trim 后
-    // 非空才作为一段）得到 orderedSegments；≥2 段时以 "\n" join 为正文并随消息
-    // 携带显式段边界（后端落历史 segments 元数据、前端立即重切 N 个用户气泡），
-    // 单段按原单条发送；0 段（纯附件）沿用旧合并文本逻辑兼容既有附件链路。
-    const orderedSegments = [
+    // T1 合并发送 + v0.6.1 用户侧分段 + 规则 Q 引用组合：
+    // 1) typedSegments = 合并队列各项文本 + 当前输入（trim 后非空才作为一段）；
+    // 2) 若存在引用草稿（quotePreview.text 非空）：引用块作为第一段（> 前缀 +
+    //    允许段内换行），再拼接用户输入段——引用块必须进 segments 数组，否则
+    //    后端以 segments 派生正文时会把引用覆盖丢失；
+    // 3) ≥2 段：单换行 join 为权威正文 + 显式 segments；1 段：原单条 text；
+    //    0 段（纯附件无引用）：沿用旧合并文本逻辑兼容既有附件链路。
+    const quote = store.state.quotePreview;
+    const quoteSeg = quote && String(quote.text ?? "").trim() ? buildQuoteBlock(quote.text) : "";
+    const typedSegments = [
       ...queuedItems.map((item) => String(item?.text ?? "").trim()),
       text,
     ].filter((part) => part);
+    const orderedSegments = quoteSeg ? [quoteSeg, ...typedSegments] : typedSegments;
     const mergedText = [
       ...queuedItems.map((item) => String(item?.text ?? "")),
       text,
@@ -583,11 +679,12 @@ export function createComposer({ root, store, api, t }) {
       autoGrow();
       for (const key of [...pending.keys()]) removePending(key);
       // 发送成功后清空该 cid 队列（失败保留，可重试；sending 期间合并按钮禁用，
-      // 队列内容即本次已合并发出的内容）
+      // 队列内容即本次已合并发出的内容）与引用草稿（失败保留供重试）
       if (cid) {
         const queuedCount = store.queuedOf(cid).length;
         for (let i = queuedCount - 1; i >= 0; i -= 1) store.removeQueued(cid, i);
       }
+      store.clearQuotePreview?.();
       setNote("");
     } catch (error) {
       // 409 双分支按 slug 先行判定（契约：session_busy 与 concurrency_limit 同为 409）；
@@ -727,11 +824,12 @@ export function createComposer({ root, store, api, t }) {
 
   /* ── 装配 ───────────────────────────────────────────── */
 
-  inner.append(statsBar, previewBar, row, foot, fileInput);
+  inner.append(statsBar, quoteBar, previewBar, row, foot, fileInput);
   root.appendChild(inner);
   autoGrow();
   updateButtons();
   renderStats();
+  renderQuoteBar();
 
   // 视口跨过窄屏断点时同步占位文案（短/长切换）
   try {
@@ -745,6 +843,7 @@ export function createComposer({ root, store, api, t }) {
 
   /** @param {Set<string>} topics */
   function onStoreChange(topics) {
+    if (topics.has("composer") || topics.has("ui")) renderQuoteBar();
     if (topics.has("stream") || topics.has("conversations") || topics.has("ui") || topics.has("messages")) {
       updateButtons();
       renderStats(); // "stream"（stats 事件）/"ui"（切会话）等 topic 到达时同步统计栏
@@ -763,6 +862,10 @@ export function createComposer({ root, store, api, t }) {
     sendBtn.setAttribute("title", t("composer.send", "发送"));
     stopBtn.setAttribute("aria-label", t("composer.stop", "停止"));
     stopBtn.setAttribute("title", t("composer.stop", "停止"));
+    quoteClose.setAttribute("aria-label", t("composer.quoteRemove", "取消引用"));
+    quoteClose.setAttribute("title", t("composer.quoteRemove", "取消引用"));
+    refreshSpecimenIndexes();
+    renderQuoteBar();
     // 语言切换后刷新 legacy 说明条文案
     if (legacyNoteShown) {
       if (isLegacyConvo()) setNote(legacyNoticeText(), "warning");

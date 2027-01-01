@@ -56,6 +56,7 @@ _API_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", r"conversations", "handle_create_conversation"),
     ("DELETE", r"conversations/(?P<cid>[^/]+)", "handle_delete_conversation"),
     ("POST", r"conversations/(?P<cid>[^/]+)/delete", "handle_delete_conversation"),
+    ("POST", r"conversations/(?P<cid>[^/]+)/read", "handle_mark_conversation_read"),
     ("GET", r"history/(?P<cid>[^/]+)", "handle_history"),
     ("POST", r"send", "handle_send"),
     ("POST", r"stop/(?P<gen_id>[^/]+)", "handle_stop"),

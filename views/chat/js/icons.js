@@ -83,6 +83,16 @@ const ICON_PATHS = {
   settings: `<path ${STROKE_ATTRS} d="M5 21v-6M5 11V3M12 21v-9M12 8V3M19 21v-4M19 13V3"/><path ${STROKE_ATTRS} d="M2.5 15h5M9.5 8h5M16.5 17h5"/>`,
   camera: `<path ${STROKE_ATTRS} d="M4 8h3l2-2.5h6L17 8h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"/><circle ${STROKE_ATTRS} cx="12" cy="13.5" r="3.4"/>`,
   link: `<path ${STROKE_ATTRS} d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path ${STROKE_ATTRS} d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>`,
+  // 全局统一 AI 几何徽标（所有会话/资料卡共用同一结构，不随人格变化）
+  assistantMark: `<path ${STROKE_ATTRS} d="M12 2.5 20.2 7.25v9.5L12 21.5 3.8 16.75v-9.5L12 2.5Z"/><path ${STROKE_ATTRS} d="M9 9.4 12 12l-3 2.6M12.6 14.6h2.9"/>`,
+  // 消息操作条：复制（叠放方片） / 引用（竖线 + 文本行）
+  copy: `<rect ${STROKE_ATTRS} x="8.5" y="8.5" width="11" height="11"/><path ${STROKE_ATTRS} d="M5 15.5V4.5h11"/>`,
+  quote: `<path ${STROKE_ATTRS} d="M4.5 5v14"/><path ${STROKE_ATTRS} d="M8.5 7.5h11M8.5 12h11M8.5 16.5h7"/>`,
+  // 会话档案选择入口（叠放档案） / 右侧资料抽屉开关（右分栏方框）
+  archive: `<path ${STROKE_ATTRS} d="M5 3.5h9l4 4v13H5V3.5Z"/><path ${STROKE_ATTRS} d="M14 3.5v4h4M8 11.5h8M8 15.5h8"/>`,
+  panelRight: `<rect ${STROKE_ATTRS} x="3" y="4" width="18" height="16"/><path ${STROKE_ATTRS} d="M15 4v16"/>`,
+  search: `<circle ${STROKE_ATTRS} cx="10.5" cy="10.5" r="6"/><path ${STROKE_ATTRS} d="M15 15l5.5 5.5"/>`,
+  pin: `<path ${STROKE_ATTRS} d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6Z"/><path ${STROKE_ATTRS} d="M12 14v7"/>`,
 };
 
 /** @type {Map<string, SVGSVGElement>} */
@@ -117,4 +127,29 @@ export function icon(name, options = {}) {
   const holder = el("span", { class: `icon${className ? ` ${className}` : ""}` });
   holder.appendChild(svg);
   return holder;
+}
+
+/** @type {number} */
+let hexPatternSeq = 0;
+
+/**
+ * 低透明度六边形晶格 SVG（资料抽屉右缘 / 档案选择器预览底色装饰）。
+ * 静态几何图案（无用户/模型内容）；透明度与裁切由使用方 CSS 控制。
+ * @param {{className?: string}} [options]
+ * @returns {SVGSVGElement}
+ */
+export function hexPatternSvg({ className = "" } = {}) {
+  hexPatternSeq += 1;
+  const patternId = `hex-lattice-${hexPatternSeq}`;
+  const inner = `<defs><pattern id="${patternId}" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M6 1 11 3.5v5L6 11 1 8.5v-5L6 1Z" fill="none" stroke="currentColor" stroke-width="1"/><path d="M18 13l5 2.5v5L18 23l-5-2.5v-5L18 13Z" fill="none" stroke="currentColor" stroke-width="1"/></pattern></defs><rect width="120" height="120" fill="url(#${patternId})"/>`;
+  const doc = svgParser.parseFromString(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">${inner}</svg>`,
+    "image/svg+xml",
+  );
+  if (doc.querySelector("parsererror")) throw new Error("hex pattern svg parse error");
+  const svg = /** @type {SVGSVGElement} */ (doc.documentElement);
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  if (className) svg.setAttribute("class", className);
+  return svg;
 }

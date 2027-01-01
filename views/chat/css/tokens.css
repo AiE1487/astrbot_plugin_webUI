@@ -129,15 +129,25 @@ html[data-theme="light"] {
   --font-mono-tag: var(--font-mono);
   --font-body: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
 
-  /* 布局度量 */
+  /* 用户气泡（浅色纸面：墨底暖白字，内部 markdown 反白高对比） */
+  --user-bubble-bg: #111111;
+  --user-bubble-fg: #F7F6F2;
+  --user-bubble-border: #111111;
+  --user-bubble-code-bg: rgba(255, 255, 255, 0.12);
+  --user-bubble-code-border: rgba(255, 255, 255, 0.26);
+  --user-bubble-link: #F5A46A;
+  --user-bubble-muted: rgba(247, 246, 242, 0.78);
+
+  /* 布局度量（单人社交外壳：会话列表列 | 聊天主列 | 可开合资料抽屉） */
   --topbar-h: 58px;
   --sidebar-w: 280px;
+  --profile-w: 300px;
   --flow-max: 880px;                         /* 消息流最大宽度（normal） */
-  --rail-w: 52px;                            /* 右轨宽度 */
   --radius: 0px;                             /* 严格零圆角 */
   --radius-lg: 0px;
 
-  /* 动效（快进慢停无弹性） */
+  /* 动效（快进慢停零弹性） */
+  --ease-snap: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
   --t-fast: 140ms;
   --t-med: 200ms;
@@ -204,6 +214,86 @@ html[data-theme="dark"] {
   --shadow-hard: rgba(0, 0, 0, 0.5);
   --scroll-thumb: rgba(255, 255, 255, 0.22);
   --scroll-thumb-hover: rgba(255, 255, 255, 0.38);
+
+  /* 用户气泡（深色仪器：反转为暖灰浅底墨字，与暗色助手卡形成分边对比） */
+  --user-bubble-bg: #E8E6DF;
+  --user-bubble-fg: #111111;
+  --user-bubble-border: #E8E6DF;
+  --user-bubble-code-bg: rgba(17, 17, 17, 0.08);
+  --user-bubble-code-border: rgba(17, 17, 17, 0.22);
+  --user-bubble-link: #8F3607;
+  --user-bubble-muted: rgba(17, 17, 17, 0.68);
+}
+
+/* ── 黑化档案主题（breach：近黑底 + 反白印章 + 深色冰青托） ── */
+html[data-theme="breach"] {
+  color-scheme: dark;
+
+  --bg-page: #060606;
+  --bg-panel: #0B0B0B;
+  --bg-soft: #0E0E0E;
+  --bg-card: #101010;
+  --bg-bubble: rgba(16, 16, 16, 0.94);
+  --bg-item: rgba(255, 255, 255, 0.05);
+  --bg-loading: #060606;
+  --bg-topbar: rgba(6, 6, 6, 0.92);
+  --ice-plate: #162025;
+
+  --ink: #F2F2EE;
+  --ink-contrast: #0B0B0B;
+  --ink-muted: #B9B8B2;
+  --text-primary: #F2F2EE;
+  --text-caption: #D2D1CB;
+  --text-secondary: #B9B8B2;
+  --text-tertiary: #9C9B95;
+  --text-disabled: #6E6D67;
+  --text-highlight: #F08A4B;
+
+  --line: rgba(255, 255, 255, 0.18);
+  --line-border: rgba(255, 255, 255, 0.18);
+  --line-divider: rgba(255, 255, 255, 0.36);
+  --line-strong: rgba(255, 255, 255, 0.36);
+  --line-hover: #EA6B1F;
+  --watermark: rgba(255, 255, 255, 0.04);
+  --grid-line: rgba(255, 255, 255, 0.035);
+  --mask: rgba(0, 0, 0, 0.64);
+  --mask-deep: rgba(0, 0, 0, 0.86);
+
+  --accent: #EA6B1F;
+  --accent-signal: #EA6B1F;
+  --accent-strong: #F08A4B;
+  --accent-soft: rgba(234, 107, 31, 0.14);
+  --accent-10: rgba(234, 107, 31, 0.14);
+  --accent-80: rgba(234, 107, 31, 0.8);
+  --accent-line: rgba(234, 107, 31, 0.5);
+  --accent-lime: #9CD12F;
+  --brand-lime: #9CD12F;
+  --lime-10: rgba(156, 209, 47, 0.14);
+  --lime-80: rgba(156, 209, 47, 0.8);
+  --error: #D91E2A;
+  --error-text: #FF6B72;
+  --warning: #F08A4B;
+  --warning-text: #F08A4B;
+  --success: #A6C74A;
+  --success-text: #A6C74A;
+  --link: #F08A4B;
+
+  --msg-user-rule: #F2F2EE;
+  --msg-assistant-rule: rgba(255, 255, 255, 0.28);
+  --table-head-bg: #161616;
+  --hard-shadow: rgba(0, 0, 0, 0.5);
+  --shadow-hard: rgba(0, 0, 0, 0.6);
+  --scroll-thumb: rgba(255, 255, 255, 0.24);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.42);
+
+  /* 用户气泡（黑化档案：暖白实底墨字，与黑灰助手卡强对比） */
+  --user-bubble-bg: #F2F2EE;
+  --user-bubble-fg: #111111;
+  --user-bubble-border: #F2F2EE;
+  --user-bubble-code-bg: rgba(17, 17, 17, 0.08);
+  --user-bubble-code-border: rgba(17, 17, 17, 0.22);
+  --user-bubble-link: #8F3607;
+  --user-bubble-muted: rgba(17, 17, 17, 0.68);
 }
 
 /* ── 基础 reset 与全局 ─────────────────────────────────── */
@@ -255,6 +345,11 @@ button:disabled {
 
 img {
   max-width: 100%;
+}
+
+/* hidden 属性优先于组件 display（如 .quote-bar / .pd-panel 的 flex） */
+[hidden] {
+  display: none !important;
 }
 
 ::selection {

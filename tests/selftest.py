@@ -771,7 +771,7 @@ async def _test_conversation_service() -> None:
     cids = [item["cid"] for item in items]
     check("C15 updated_at 降序", cids.index(info["cid"]) < cids.index(older["cid"]), str(cids))
     shape = items[0]
-    check("C16 列表项契约键", set(shape.keys()) == {"cid", "title", "persona_id", "updated_at"}, str(shape.keys()))
+    check("C16 列表项契约键", set(shape.keys()) == {"cid", "title", "persona_id", "updated_at", "last_excerpt", "last_read_at"}, str(shape.keys()))
     check("C17 updated_at ISO 带时区", "T" in shape["updated_at"])
 
     # 生效人格解析（AI 名称标签数据源）：绑定有效原样返回；绑定缺省/已删人格
@@ -983,6 +983,665 @@ async def _test_conversation_service() -> None:
     check("C37 legacy 归档列表项照常", legacy_item["legacy"] is True and legacy_item["busy"] is False and legacy_item["title"] == "归档消息")
     legacy_hist = await conversation_service.page_history(context, sandbox, legacy2, 1, 30)
     check("C37b legacy 归档历史照常", legacy_hist.get("legacy") is True and legacy_hist["messages"][0]["text"] == "归档消息")
+
+
+# ---------------------------------------------------------------------------
+# N. 会话摘要 last_excerpt 与阅读游标 last_read_at（social-ui-spec §6）
+# ---------------------------------------------------------------------------
+
+
+async def _test_conversation_index() -> None:
+    print("== N. 会话摘要 last_excerpt 与阅读游标 last_read_at（social-ui-spec §6） ==")
+    # 纯函数：空白折叠 + 80 字截断
+    check("N1 摘要折叠连续空白", uistore.normalize_excerpt("  hello \n\t world  \r\n") == "hello world")
+    long_text = "字" * 120
+    check(
+        "N2 摘要前 80 字截断",
+        uistore.normalize_excerpt(long_text) == "字" * 80 and uistore.EXCERPT_MAX_LEN == 80,
+    )
+    check("N3 摘要空输入为空串", uistore.normalize_excerpt(None) == "" and uistore.normalize_excerpt("   \n ") == "")
+    check("N3b 摘要混合空白后截断到 80", len(uistore.normalize_excerpt("ab cd\n" * 50)) == 80)
+
+    sandbox = fresh_sandbox()
+    chat_service._GENERATIONS.clear()
+    plugin = make_plugin(sandbox)
+    context = plugin.context
+    hm = context.message_history_manager
+
+    cid_a = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    cid_b = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+
+    # 无历史：last_excerpt="" 且不误建索引；last_read_at 回退 updated_at（无未读基线）
+    items = await conversation_service.list_conversations(context, sandbox)
+    fresh_item = next(i for i in items if i["cid"] == cid_a)
+    check("N4 无历史摘要为空串", fresh_item["last_excerpt"] == "")
+    check(
+        "N5 无游标回退 updated_at 无未读基线",
+        fresh_item["last_read_at"] == fresh_item["updated_at"] and fresh_item["last_read_at"] != "",
+        str(fresh_item),
+    )
+    check("N6 无摘要刷新不写索引文件", not uistore.conversation_index_file(sandbox).exists())
+    check("N6b 无历史 refresh 返回空串不报错", await conversation_service.refresh_conversation_excerpt(context, sandbox, cid_a) == "")
+
+    # 有历史：摘要取最后一条可见文本（bot），空白折叠 + 80 字截断
+    await hm.insert(
+        platform_id="webchat", user_id=cid_a,
+        content={"type": "user", "message": [{"type": "plain", "text": "第一条用户消息"}]},
+        sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", turn_id="tn1",
+    )
+    long_bot = "  第一行\n\n第二行   很长 " + "甲" * 100
+    await hm.insert(
+        platform_id="webchat", user_id=cid_a,
+        content={"type": "bot", "message": [{"type": "plain", "text": long_bot}]},
+        sender_id="bot", sender_name="bot", turn_id="tn1",
+    )
+    expected_excerpt = uistore.normalize_excerpt(long_bot)
+    refreshed = await conversation_service.refresh_conversation_excerpt(context, sandbox, cid_a)
+    check(
+        "N7 摘要取最后一条 bot 文本（折叠+截断）",
+        refreshed == expected_excerpt and refreshed.startswith("第一行 第二行 很长 ") and len(refreshed) == 80,
+        refreshed,
+    )
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "N8 索引条目落盘（excerpt/message_at/read_at 字段齐）",
+        entries[cid_a]["last_excerpt"] == expected_excerpt
+        and bool(entries[cid_a].get("last_message_at"))
+        and entries[cid_a].get("last_read_at") == "",
+        str(entries.get(cid_a)),
+    )
+
+    # 纯附件（无 plain 文本）最后一条不清空既有摘要
+    await hm.insert(
+        platform_id="webchat", user_id=cid_a,
+        content={"type": "bot", "message": [{"type": "image", "attachment_id": "att_x", "filename": "x.png"}]},
+        sender_id="bot", sender_name="bot", turn_id="tn1",
+    )
+    check(
+        "N9 纯附件消息不清空既有摘要",
+        await conversation_service.refresh_conversation_excerpt(context, sandbox, cid_a) == expected_excerpt,
+    )
+
+    # fallback 文本（历史为空时用本轮用户输入兜底）
+    cid_c = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    fallback_excerpt = await conversation_service.refresh_conversation_excerpt(
+        context, sandbox, cid_c, fallback_text="  兜底\n  文本  "
+    )
+    check("N10 无历史时 fallback 文本兜底摘要", fallback_excerpt == "兜底 文本", fallback_excerpt)
+
+    # 列表接口：宿主项带 last_excerpt / last_read_at
+    items = await conversation_service.list_conversations(context, sandbox)
+    by_cid = {i["cid"]: i for i in items}
+    check(
+        "N11 列表项摘要来自索引/历史",
+        by_cid[cid_a]["last_excerpt"] == expected_excerpt
+        and by_cid[cid_c]["last_excerpt"] == "兜底 文本"
+        and by_cid[cid_b]["last_excerpt"] == "",
+        str({k: v.get("last_excerpt") for k, v in by_cid.items()}),
+    )
+
+    # 标记已读：更新游标并返回摘要项，不影响其他会话
+    cursor = "2026-01-02T03:04:05+00:00"
+    summary_a = await conversation_service.mark_conversation_read(context, sandbox, cid_a, read_at=cursor)
+    check(
+        "N12 标记已读返回更新后的会话摘要",
+        summary_a["cid"] == cid_a
+        and set(summary_a.keys()) == {"cid", "title", "persona_id", "updated_at", "last_excerpt", "last_read_at"}
+        and summary_a["last_read_at"] == cursor
+        and summary_a["last_excerpt"] == expected_excerpt,
+        str(summary_a),
+    )
+    items = await conversation_service.list_conversations(context, sandbox)
+    by_cid = {i["cid"]: i for i in items}
+    check(
+        "N13 标记已读游标生效且不影响其他会话",
+        by_cid[cid_a]["last_read_at"] == cursor
+        and by_cid[cid_b]["last_read_at"] == by_cid[cid_b]["updated_at"]
+        and by_cid[cid_c]["last_read_at"] == by_cid[cid_c]["updated_at"],
+        str({k: v.get("last_read_at") for k, v in by_cid.items()}),
+    )
+    # 摘要刷新不覆盖既有阅读游标
+    await conversation_service.refresh_conversation_excerpt(context, sandbox, cid_a)
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "N14 摘要刷新保留阅读游标",
+        entries[cid_a]["last_read_at"] == cursor and entries[cid_a]["last_excerpt"] == expected_excerpt,
+        str(entries.get(cid_a)),
+    )
+
+    # 旧索引兼容：缺 last_excerpt/last_read_at 的条目（或旧版本结构）不报错，默认无未读基线
+    uistore.conversation_index_file(sandbox).write_text(
+        json.dumps({"version": 1, "conversations": {cid_a: {}, cid_b: {"last_excerpt": "旧摘要"}}}),
+        encoding="utf-8",
+    )
+    old_entries = await uistore.load_conversation_index(sandbox)
+    check("N15 旧索引缺字段条目可读", old_entries.get(cid_a) == {} and old_entries.get(cid_b) == {"last_excerpt": "旧摘要"})
+    items = await conversation_service.list_conversations(context, sandbox)
+    by_cid = {i["cid"]: i for i in items}
+    check(
+        "N16 旧索引兼容默认（摘要从历史对账/游标回退 updated_at）",
+        by_cid[cid_a]["last_excerpt"] == expected_excerpt
+        and by_cid[cid_a]["last_read_at"] == by_cid[cid_a]["updated_at"]
+        and by_cid[cid_b]["last_read_at"] == by_cid[cid_b]["updated_at"],
+        str({k: (v.get("last_excerpt"), v.get("last_read_at")) for k, v in by_cid.items()}),
+    )
+
+    # 索引损坏：兜底空表不报错、不清盘
+    index_path = uistore.conversation_index_file(sandbox)
+    index_path.write_text("not-json{{{", encoding="utf-8")
+    check("N17 损坏索引兜底空表", await uistore.load_conversation_index(sandbox) == {})
+    check("N17b 损坏索引保留原文件", index_path.read_text(encoding="utf-8") == "not-json{{{")
+    items = await conversation_service.list_conversations(context, sandbox)
+    by_cid = {i["cid"]: i for i in items}
+    check(
+        "N18 损坏索引下列表照常（摘要由历史恢复）",
+        by_cid[cid_a]["last_excerpt"] == expected_excerpt
+        and bool(by_cid[cid_a]["last_read_at"]),
+        str(by_cid[cid_a]),
+    )
+    await conversation_service.mark_conversation_read(context, sandbox, cid_a, read_at=cursor)
+    check(
+        "N18b 损坏索引后续写入自愈",
+        (await uistore.load_conversation_index(sandbox)).get(cid_a, {}).get("last_read_at") == cursor,
+    )
+
+    # legacy 归档：摘要取归档最后一条可见文本，游标缺失回退归档 updated_at
+    legacy_cid = uuid.uuid4().hex
+    archive_updated = "2025-05-06T07:08:09+00:00"
+    legacy_text = "  归档\n最后   一条  " + "乙" * 90
+    _write_archive(
+        sandbox, legacy_cid,
+        [
+            {"id": "m_l1", "role": "user", "text": "旧归档首条"},
+            {"id": "m_l2", "role": "assistant", "text": legacy_text},
+        ],
+        updated_at=archive_updated,
+    )
+    legacy_item = next(
+        i for i in await conversation_service.list_conversations(context, sandbox) if i["cid"] == legacy_cid
+    )
+    check(
+        "N19 legacy 归档摘要与游标默认",
+        legacy_item["last_excerpt"] == uistore.normalize_excerpt(legacy_text)
+        and len(legacy_item["last_excerpt"]) == 80
+        and legacy_item["last_read_at"] == archive_updated
+        and legacy_item["legacy"] is True,
+        str(legacy_item),
+    )
+    legacy_read = await conversation_service.mark_conversation_read(context, sandbox, legacy_cid, read_at=cursor)
+    check(
+        "N20 legacy 归档标记已读",
+        legacy_read["last_read_at"] == cursor and legacy_read["legacy"] is True and legacy_read["busy"] is False,
+        str(legacy_read),
+    )
+
+    # 未知会话标记已读 -> ConversationNotFoundError
+    try:
+        await conversation_service.mark_conversation_read(context, sandbox, uuid.uuid4().hex)
+        check("N21 未知会话标记已读报错", False)
+    except conversation_service.ConversationNotFoundError:
+        check("N21 未知会话标记已读报错", True)
+
+    # 删除会话级联清理索引条目（其他会话条目保留）
+    await conversation_service.delete_conversation(context, cid_a, sandbox)
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "N22 删除会话清理索引条目且保留其他条目",
+        cid_a not in entries and legacy_cid in entries,
+        str(list(entries)),
+    )
+
+    # ── 路由：POST conversations/<cid>/read + 生成终态摘要刷新 ──
+    sandbox_r = fresh_sandbox()
+    chat_service._GENERATIONS.clear()
+    plugin_r = make_plugin(sandbox_r)
+    context_r = plugin_r.context
+    routes.register_routes(plugin_r)
+    handlers = {
+        (route, tuple(sorted(methods))): view
+        for route, view, methods, _desc in plugin_r.context.routes
+    }
+    read_handler = handlers.get(("/astrbot_plugin_webui/conversations/<cid>/read", ("POST",)))
+    check("N23 read 路由精确注册", callable(read_handler))
+    stub_request.set_json(None)
+
+    # 端到端：send -> 注入 -> 排水 -> done 后摘要更新为 bot 回复
+    info_r = await conversation_service.create_conversation(context_r, None, None, data_dir=sandbox_r)
+    cid_r = info_r["cid"]
+    gen_r = await chat_service.start_generation(plugin_r, cid_r, "用户这轮问题")
+    await feed_frames(gen_r, _std_frames(gen_r))
+    entry_r = chat_service._GENERATIONS[gen_r]
+    done_ok = await wait_for(
+        lambda: entry_r["task"].done() and any(e["event"] == "done" for e in entry_r["buffer"]),
+        timeout=10,
+    )
+    check("N24 生成终态完成", done_ok)
+    entries_r = await uistore.load_conversation_index(sandbox_r)
+    check(
+        "N25 生成终态后更新 last_excerpt",
+        entries_r.get(cid_r, {}).get("last_excerpt") == "今天晴",
+        str(entries_r),
+    )
+    chat_service._GENERATIONS.clear()
+
+    # 路由：标记已读返回更新后的会话摘要（含 busy/gen_id）
+    resp = await read_handler(cid=cid_r)
+    data = resp["data"]
+    check(
+        "N26 POST read 200 返回 {ok, conversation}",
+        resp["status"] == 200 and data["ok"] is True
+        and set(data["conversation"].keys()) == {
+            "cid", "title", "persona_id", "updated_at",
+            "last_excerpt", "last_read_at", "busy", "gen_id",
+        }
+        and data["conversation"]["cid"] == cid_r
+        and data["conversation"]["last_excerpt"] == "今天晴"
+        and data["conversation"]["busy"] is False
+        and data["conversation"]["gen_id"] is None
+        and bool(data["conversation"]["last_read_at"]),
+        str(data),
+    )
+    cursor_r = "2026-02-03T04:05:06+00:00"
+    stub_request.set_json({"read_at": cursor_r})
+    resp = await read_handler(cid=cid_r)
+    check(
+        "N27 POST read 可选 read_at 游标",
+        resp["status"] == 200 and resp["data"]["conversation"]["last_read_at"] == cursor_r,
+        str(resp),
+    )
+    # 列表接口同步反映新游标（另一会话未被改动）
+    info_r2 = await conversation_service.create_conversation(context_r, None, None, data_dir=sandbox_r)
+    list_resp = await handlers[("/astrbot_plugin_webui/conversations", ("GET",))]()
+    list_items = {i["cid"]: i for i in list_resp["data"]["conversations"]}
+    check(
+        "N28 列表项含 last_excerpt/last_read_at 且游标按会话隔离",
+        set(list_items[cid_r].keys()) == {
+            "cid", "title", "persona_id", "updated_at",
+            "last_excerpt", "last_read_at", "busy", "gen_id",
+        }
+        and list_items[cid_r]["last_read_at"] == cursor_r
+        and list_items[info_r2["cid"]]["last_read_at"] == list_items[info_r2["cid"]]["updated_at"],
+        str(list_items.get(cid_r)),
+    )
+
+    # 路由校验：未知 cid -> 404；非法 cid/非法 read_at -> 400 契约错误包
+    stub_request.set_json(None)
+    resp = await read_handler(cid=uuid.uuid4().hex)
+    check(
+        "N29 POST read 未知 cid 404",
+        resp["status"] == 404 and resp["data"]["error"] == "not_found"
+        and set(resp["data"].keys()) == {"code", "error", "message"},
+        str(resp),
+    )
+    resp = await read_handler(cid="   ")
+    check("N30 POST read 空白 cid 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request", str(resp))
+    resp = await read_handler(cid="../x")
+    check("N31 POST read 含路径分隔符 cid 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request", str(resp))
+    stub_request.set_json({"read_at": 123})
+    resp = await read_handler(cid=cid_r)
+    check("N32 POST read 非字符串 read_at 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request", str(resp))
+    stub_request.set_json({"read_at": "not-a-time"})
+    resp = await read_handler(cid=cid_r)
+    check("N33 POST read 非法 ISO read_at 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request", str(resp))
+    stub_request.set_json(["bad-body"])
+    resp = await read_handler(cid=cid_r)
+    check("N34 POST read 非对象请求体 400", resp["status"] == 400 and resp["data"]["error"] == "invalid_request", str(resp))
+    stub_request.set_json(None)
+
+    # standalone 鉴权先行：/api/* 任意路径（含 read 端点）无 token 一律 401
+    class _FakeAioWeb:
+        @staticmethod
+        def json_response(data, status=200):
+            return {"status": status, "data": data}
+
+    fake_req = SimpleNamespace(
+        match_info={"endpoint": f"conversations/{cid_r}/read"},
+        method="POST",
+        headers={},
+        query={},
+    )
+    resp = await standalone._handle_api(fake_req, plugin_r, _FakeAioWeb())
+    check(
+        "N35 standalone 无 token 访问 read 端点 401",
+        resp["status"] == 401 and resp["data"]["error"] == "unauthorized",
+        str(resp),
+    )
+
+
+# ---------------------------------------------------------------------------
+# V. 会话活动时刻持久化（评审修复：宿主 updated_at 不随消息更新 → 索引活动时刻
+#    并入 updated_at，刷新/新标签重开后未读派生与列表排序仍正确）
+# ---------------------------------------------------------------------------
+
+
+async def _test_unread_activity_persistence() -> None:
+    print("== V. 会话活动时刻持久化（刷新后未读派生 / 列表排序 / watch 主动消息） ==")
+    chat_service._GENERATIONS.clear()
+    watch_service._LIVE_STREAMS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    context = plugin.context
+    db = context.db
+    mgr = _stub_queue_mgr()
+
+    cid_a = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    cid_b = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    # 宿主 platform_sessions.updated_at 仅在建会话/改题时刷新：这里设成较旧时间
+    old_a = datetime.now(timezone.utc) - timedelta(hours=2)
+    old_b = datetime.now(timezone.utc) - timedelta(hours=3)
+    db.platform_sessions[cid_a].updated_at = old_a
+    db.platform_sessions[cid_b].updated_at = old_b
+
+    cursor_prev = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    await conversation_service.mark_conversation_read(context, sandbox, cid_a, read_at=cursor_prev)
+    before_items = {i["cid"]: i for i in await conversation_service.list_conversations(context, sandbox)}
+    check(
+        "V1 活动前 updated_at 为宿主旧值（游标不早于它，无不实未读）",
+        before_items[cid_a]["updated_at"] == old_a.isoformat()
+        and before_items[cid_a]["last_read_at"] == cursor_prev
+        and datetime.fromisoformat(before_items[cid_a]["last_read_at"])
+        >= datetime.fromisoformat(before_items[cid_a]["updated_at"]),
+        str(before_items[cid_a]),
+    )
+
+    # watch 主动消息：消费循环产出事件并写会话索引活动时刻（摘要 + last_message_at）
+    request_id, queue = pipeline_bridge.create_passive_watch(cid_a)
+    events: list[tuple[str, dict]] = []
+    consumer = asyncio.create_task(
+        watch_service.consume_watch_queue(
+            context, cid_a, request_id, queue,
+            lambda event, data: events.append((event, data)),
+            data_dir=sandbox,
+        )
+    )
+    await mgr.put_back_queue(request_id, {"type": "plain", "data": "主动消息甲", "streaming": True, "chain_type": None, "message_id": request_id})
+    await mgr.put_back_queue(request_id, {"type": "complete", "data": "", "streaming": True, "chain_type": None, "message_id": request_id})
+    check("V2 watch 主动消息产 watch_message 事件", await wait_for(lambda: len(events) == 1, timeout=2), str(events))
+    idx_a: dict = {}
+    for _ in range(100):
+        entries = await uistore.load_conversation_index(sandbox)
+        idx_a = entries.get(cid_a, {})
+        if idx_a.get("last_message_at"):
+            break
+        await asyncio.sleep(0.01)
+    consumer.cancel()
+    try:
+        await consumer
+    except asyncio.CancelledError:
+        pass
+    check(
+        "V3 watch 主动消息写索引摘要与活动时刻",
+        idx_a.get("last_excerpt") == "主动消息甲" and bool(idx_a.get("last_message_at")),
+        str(idx_a),
+    )
+    check(
+        "V4 宿主 platform_sessions.updated_at 不随消息变化（必须并入索引活动时刻）",
+        db.platform_sessions[cid_a].updated_at == old_a,
+        str(db.platform_sessions[cid_a].updated_at),
+    )
+    items = await conversation_service.list_conversations(context, sandbox)
+    cids_order = [i["cid"] for i in items]
+    by_cid = {i["cid"]: i for i in items}
+    item_a = by_cid[cid_a]
+    check(
+        "V5 列表 updated_at 并入索引 last_message_at",
+        item_a["updated_at"] == idx_a["last_message_at"]
+        and item_a["updated_at"] != old_a.isoformat(),
+        str(item_a),
+    )
+    check(
+        "V6 有新活动的会话排到最前",
+        cids_order.index(cid_a) < cids_order.index(cid_b),
+        str(cids_order),
+    )
+    check(
+        "V7 刷新后未读可派生（阅读游标早于 updated_at）",
+        item_a["last_read_at"] == cursor_prev
+        and datetime.fromisoformat(item_a["last_read_at"])
+        < datetime.fromisoformat(item_a["updated_at"]),
+        str(item_a),
+    )
+
+    # 生成终态：首次生成写活动时刻；重复同一回复（摘要未变）仍推进 last_message_at
+    gen_b1 = await chat_service.start_generation(plugin, cid_b, "第一问")
+    await feed_frames(gen_b1, [
+        {"type": "plain", "data": "今天晴", "streaming": True, "chain_type": None, "message_id": gen_b1},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_b1},
+    ])
+    entry_b1 = chat_service._GENERATIONS[gen_b1]
+    check("V8 首次生成完成后任务收尾", await wait_for(lambda: entry_b1["task"].done(), timeout=10))
+    entries = await uistore.load_conversation_index(sandbox)
+    first_stamp = str(entries.get(cid_b, {}).get("last_message_at") or "")
+    check(
+        "V9 生成终态写索引摘要与活动时刻",
+        bool(first_stamp) and entries[cid_b].get("last_excerpt") == "今天晴",
+        str(entries.get(cid_b)),
+    )
+    cursor_b = uistore.now_iso()
+    await conversation_service.mark_conversation_read(context, sandbox, cid_b, read_at=cursor_b)
+
+    gen_b2 = await chat_service.start_generation(plugin, cid_b, "再问一次")
+    await feed_frames(gen_b2, [
+        {"type": "plain", "data": "今天晴", "streaming": True, "chain_type": None, "message_id": gen_b2},
+        {"type": "end", "data": "", "streaming": False, "message_id": gen_b2},
+    ])
+    entry_b2 = chat_service._GENERATIONS[gen_b2]
+    check("V10 重复回复生成完成后任务收尾", await wait_for(lambda: entry_b2["task"].done(), timeout=10))
+    entries = await uistore.load_conversation_index(sandbox)
+    second_stamp = str(entries.get(cid_b, {}).get("last_message_at") or "")
+    check(
+        "V11 摘要未变（重复回复）仍推进 last_message_at",
+        bool(second_stamp)
+        and datetime.fromisoformat(second_stamp) > datetime.fromisoformat(first_stamp)
+        and entries[cid_b].get("last_excerpt") == "今天晴",
+        str((first_stamp, second_stamp)),
+    )
+    items = await conversation_service.list_conversations(context, sandbox)
+    item_b = next(i for i in items if i["cid"] == cid_b)
+    check(
+        "V12 生成终态后 updated_at=索引活动时刻且游标早于活动（刷新派生未读）",
+        item_b["updated_at"] == second_stamp
+        and item_b["last_read_at"] == cursor_b
+        and datetime.fromisoformat(item_b["last_read_at"])
+        < datetime.fromisoformat(item_b["updated_at"]),
+        str(item_b),
+    )
+    check(
+        "V13 生成终态同样不改宿主 platform_sessions.updated_at",
+        db.platform_sessions[cid_b].updated_at == old_b,
+        str(db.platform_sessions[cid_b].updated_at),
+    )
+    chat_service._GENERATIONS.clear()
+
+
+# ---------------------------------------------------------------------------
+# V2. standalone 路由表一致性（评审修复：新增 read 端点漏入 _API_ROUTES）
+# ---------------------------------------------------------------------------
+
+
+async def _test_standalone_route_parity() -> None:
+    print("== V2. standalone 路由表与 routes.register_routes 一致性（read 端点回归） ==")
+    chat_service._GENERATIONS.clear()
+    standalone._TOKENS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    routes.register_routes(plugin)
+
+    registered: dict[tuple[str, str], str] = {}
+    for route, view, methods, _desc in plugin.context.routes:
+        suffix = route.removeprefix("/astrbot_plugin_webui/")
+        for method in methods:
+            registered[(method, suffix)] = str(getattr(view, "__name__", "")).removeprefix("webui_")
+
+    mismatches = []
+    for (method, suffix), handler_name in registered.items():
+        if suffix == "upload":
+            continue  # upload 走独立 multipart 分支，不在 _API_ROUTES 表
+        sample = re.sub(r"<[^/]+>", "sample", suffix)
+        matched = [name for m, pat, name in standalone._API_ROUTES if m == method and re.fullmatch(pat, sample)]
+        if matched != [handler_name]:
+            mismatches.append((method, suffix, matched, handler_name))
+    check(
+        "V2-1 standalone _API_ROUTES 覆盖全部注册端点且 handler 对应",
+        not mismatches,
+        str(mismatches),
+    )
+    extra = []
+    for method, pattern, name in standalone._API_ROUTES:
+        matched = [
+            handler for (m, suffix), handler in registered.items()
+            if m == method and re.fullmatch(pattern, re.sub(r"<[^/]+>", "sample", suffix))
+        ]
+        if matched != [name]:
+            extra.append((method, pattern, name, matched))
+    check("V2-2 _API_ROUTES 无多余/失配条目", not extra, str(extra))
+
+    cid = (await conversation_service.create_conversation(plugin.context, None, None, data_dir=sandbox))["cid"]
+
+    class _FakeAioWeb:
+        @staticmethod
+        def json_response(data, status=200):
+            return {"status": status, "data": data}
+
+        @staticmethod
+        def Response(body=b"", status=200, content_type="application/json"):
+            return {"status": status, "body": body, "content_type": content_type}
+
+    class _FakeAioRequest:
+        def __init__(self, endpoint, headers=None, query=None):
+            self.match_info = {"endpoint": endpoint}
+            self.method = "POST"
+            self.headers = headers or {}
+            self.query = query or {}
+            self.rel_url = f"/api/{endpoint}"
+            self.cookies = {}
+            self.client = SimpleNamespace(host="127.0.0.1")
+
+    token = standalone._issue_token()
+    cursor = "2026-04-05T06:07:08+00:00"
+    stub_request.set_json({"read_at": cursor})
+    resp = await standalone._handle_api(
+        _FakeAioRequest(
+            f"conversations/{cid}/read",
+            headers={"Authorization": f"Bearer {token}"},
+        ),
+        plugin,
+        _FakeAioWeb(),
+    )
+    stub_request.set_json(None)
+    check("V2-3 standalone 鉴权后 POST read 分发返回 200（不再 404）", resp.get("status") == 200, str(resp))
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "V2-4 standalone read 更新阅读游标落盘",
+        entries.get(cid, {}).get("last_read_at") == cursor,
+        str(entries),
+    )
+    standalone._TOKENS.discard(token)
+
+
+# ---------------------------------------------------------------------------
+# V3. 列表对账不伪造会话活动时刻（评审修复：索引缺失/损坏时不把老会话刷成 now）
+# ---------------------------------------------------------------------------
+
+
+async def _test_list_reconcile_no_activity() -> None:
+    print("== V3. 列表对账不伪造活动时刻（索引缺失保宿主排序 / 已读不误标 / 滞后历史不回退） ==")
+    chat_service._GENERATIONS.clear()
+    sandbox = fresh_sandbox()
+    plugin = make_plugin(sandbox)
+    context = plugin.context
+    db = context.db
+    hm = context.message_history_manager
+
+    cid_a = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    cid_b = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    old_a = datetime.now(timezone.utc) - timedelta(hours=1)
+    old_b = datetime.now(timezone.utc) - timedelta(hours=3)
+    db.platform_sessions[cid_a].updated_at = old_a
+    db.platform_sessions[cid_b].updated_at = old_b
+    await hm.insert(
+        platform_id="webchat", user_id=cid_a,
+        content={"type": "user", "message": [{"type": "plain", "text": "甲的历史"}]},
+        sender_id="astrbot_plugin_webui", sender_name="astrbot_plugin_webui", turn_id="t1",
+    )
+    await hm.insert(
+        platform_id="webchat", user_id=cid_b,
+        content={"type": "bot", "message": [{"type": "plain", "text": "乙的历史"}]},
+        sender_id="bot", sender_name="bot", turn_id="t1",
+    )
+    check("V3-1 索引文件初始不存在（升级/索引丢失场景）", not uistore.conversation_index_file(sandbox).exists())
+    items = await conversation_service.list_conversations(context, sandbox)
+    order = [i["cid"] for i in items]
+    by_cid = {i["cid"]: i for i in items}
+    check(
+        "V3-2 索引缺失时保持宿主 updated_at 排序（A 在 B 前）",
+        order.index(cid_a) < order.index(cid_b),
+        str(order),
+    )
+    check(
+        "V3-3 列表对账不改写 updated_at（不伪造为 now）",
+        by_cid[cid_a]["updated_at"] == old_a.isoformat()
+        and by_cid[cid_b]["updated_at"] == old_b.isoformat(),
+        str({k: v["updated_at"] for k, v in by_cid.items()}),
+    )
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "V3-4 列表对账只补摘要、不写 last_message_at",
+        entries.get(cid_a, {}).get("last_excerpt") == "甲的历史"
+        and entries.get(cid_b, {}).get("last_excerpt") == "乙的历史"
+        and "last_message_at" not in entries.get(cid_a, {})
+        and "last_message_at" not in entries.get(cid_b, {}),
+        str(entries),
+    )
+    read_at = uistore.now_iso()
+    summary_b = await conversation_service.mark_conversation_read(context, sandbox, cid_b, read_at=read_at)
+    check(
+        "V3-5 索引缺失时标记已读：last_read_at 不被伪造的 updated_at 超过",
+        summary_b["last_read_at"] == read_at
+        and datetime.fromisoformat(summary_b["updated_at"]) <= datetime.fromisoformat(read_at),
+        str(summary_b),
+    )
+
+    # 宿主落库滞后于 watch 记录：历史行时间早于索引活动时刻，不用旧行覆盖已存摘要
+    cid_c = (await conversation_service.create_conversation(context, None, None, data_dir=sandbox))["cid"]
+    await hm.insert(
+        platform_id="webchat", user_id=cid_c,
+        content={"type": "bot", "message": [{"type": "plain", "text": "旧历史文本"}]},
+        sender_id="bot", sender_name="bot", turn_id="t2",
+    )
+    for row in hm.rows:
+        if row.user_id == cid_c:
+            row.created_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+    watch_ts = uistore.now_iso()
+    await uistore.update_conversation_excerpt(sandbox, cid_c, "主动消息新摘要", ts=watch_ts)
+    items = await conversation_service.list_conversations(context, sandbox)
+    item_c = next(i for i in items if i["cid"] == cid_c)
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "V3-6 历史落库滞后时列表对账不回退已存摘要与活动时刻",
+        item_c["last_excerpt"] == "主动消息新摘要"
+        and entries[cid_c]["last_excerpt"] == "主动消息新摘要"
+        and entries[cid_c]["last_message_at"] == watch_ts
+        and item_c["updated_at"] == watch_ts,
+        str((item_c, entries.get(cid_c))),
+    )
+    # 历史落库追平后：补写新摘要但仍不伪造活动时刻
+    await hm.insert(
+        platform_id="webchat", user_id=cid_c,
+        content={"type": "bot", "message": [{"type": "plain", "text": "落库追平的新文本"}]},
+        sender_id="bot", sender_name="bot", turn_id="t3",
+    )
+    items = await conversation_service.list_conversations(context, sandbox)
+    item_c2 = next(i for i in items if i["cid"] == cid_c)
+    entries = await uistore.load_conversation_index(sandbox)
+    check(
+        "V3-7 历史追平后摘要更新但活动时刻仍为真实事件时间",
+        item_c2["last_excerpt"] == "落库追平的新文本"
+        and entries[cid_c]["last_excerpt"] == "落库追平的新文本"
+        and entries[cid_c]["last_message_at"] == watch_ts
+        and item_c2["updated_at"] == watch_ts,
+        str((item_c2, entries.get(cid_c))),
+    )
 
 
 def umo_of(cid: str) -> str:
@@ -2469,6 +3128,7 @@ def test_routes() -> None:
         "/astrbot_plugin_webui/conversations": ["GET", "POST"],
         "/astrbot_plugin_webui/conversations/<cid>": ["DELETE"],
         "/astrbot_plugin_webui/conversations/<cid>/delete": ["POST"],
+        "/astrbot_plugin_webui/conversations/<cid>/read": ["POST"],
         "/astrbot_plugin_webui/history/<cid>": ["GET"],
         "/astrbot_plugin_webui/send": ["POST"],
         "/astrbot_plugin_webui/stop/<gen_id>": ["POST"],
@@ -2540,7 +3200,7 @@ def test_routes() -> None:
         stub_request.set_json(None)
         resp = await call("/astrbot_plugin_webui/conversations", "GET")
         items = resp["data"]["conversations"]
-        check("E13 会话列表 busy/gen_id 键", all(set(i.keys()) == {"cid", "title", "persona_id", "updated_at", "busy", "gen_id"} for i in items), str(items[0].keys() if items else None))
+        check("E13 会话列表 busy/gen_id 键", all(set(i.keys()) == {"cid", "title", "persona_id", "updated_at", "last_excerpt", "last_read_at", "busy", "gen_id"} for i in items), str(items[0].keys() if items else None))
         check("E13b 无任务时 gen_id null", all(i["gen_id"] is None and i["busy"] is False for i in items))
         chat_service._GENERATIONS["fake-gen"] = {"gen_id": "fake-gen", "cid": cid, "task": None, "buffer": sse.new_buffer(), "waiters": set(), "finished": False, "finished_at": None, "last_seq": -1}
         resp = await call("/astrbot_plugin_webui/conversations", "GET")
@@ -3350,6 +4010,10 @@ def main() -> int:
     test_sse()
     asyncio.run(_test_uistore())
     asyncio.run(_test_conversation_service())
+    asyncio.run(_test_conversation_index())
+    asyncio.run(_test_unread_activity_persistence())
+    asyncio.run(_test_list_reconcile_no_activity())
+    asyncio.run(_test_standalone_route_parity())
     asyncio.run(_test_chat_happy_path())
     asyncio.run(_test_chat_session_busy())
     asyncio.run(_test_chat_concurrency())

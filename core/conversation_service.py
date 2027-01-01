@@ -22,6 +22,10 @@
 - 历史读取：新建会话读平台历史（page 1 最新、页内旧->新、has_more 配
   count()），映射富历史 schema；无宿主会话且有归档文件时读 uistore 归档，
   响应附 ``legacy: true``；
+- 会话摘要与阅读游标（social-ui-spec §6）：列表项附 ``last_excerpt``（最后
+  一条可见文本前 80 字）与 ``last_read_at``（阅读游标，缺失回退 updated_at
+  无未读基线）；索引独立落 uistore ``conversation_index.json``，不污染宿主
+  管道注入与平台历史结构；
 - v1.0 的 LLM 权威历史双写（append_history_pair/build_contexts）随旧直调
   路径一并废止。
 
@@ -259,16 +263,30 @@ async def list_conversations(context: Context, data_dir=None) -> list[dict]:
     """会话列表（GET conversations 数据源）：宿主 platform_sessions + legacy 归档。
 
     Args:
-        data_dir: 插件数据目录（None 时跳过 legacy 归档扫描，仅供测试）。
+        data_dir: 插件数据目录（None 时跳过 legacy 归档扫描与摘要索引持久化，仅供测试）。
 
     Returns:
         dict 列表（updated_at 降序）：宿主项 ``{cid, title, persona_id,
-        updated_at}``，``persona_id`` 为**会话生效人格**（绑定的 persona_id
-        缺省/已删除时回退该会话 umo 的默认人格，与宿主 LLM 时解析一致，
-        前端 AI 名称标签据此显示人格名）；legacy 项追加 ``legacy: True,
-        busy: False, persona_id: None``（busy 由 routes 层并入宿主项）。
+        updated_at, last_excerpt, last_read_at}``，``persona_id`` 为**会话生效
+        人格**（绑定的 persona_id 缺省/已删除时回退该会话 umo 的默认人格，与
+        宿主 LLM 时解析一致，前端 AI 名称标签据此显示人格名）；legacy 项追加
+        ``legacy: True, busy: False, persona_id: None``（busy 由 routes 层并入宿主项）。
+
+        - ``updated_at``：会话活动时刻 = max(宿主 ``platform_sessions.updated_at``,
+          索引 ``last_message_at``)。宿主 4.30.3 的 ``PlatformSession.updated_at``
+          不随消息落库更新（仅建会话/改题时刷新），必须并入插件索引记录的真实
+          消息活动时刻，否则刷新后未读派生（游标 < updated_at）与列表排序失效。
+          ``last_message_at`` 只由真实消息事件写入（生成终态/主动消息 watch），
+          列表对账绝不推进它（否则索引重建后老会话会被集体刷成 now 排序倒置）；
+        - ``last_excerpt``：最后一条用户/bot 可见文本前 80 字（空白折叠）；无消息
+          或旧数据缺字段时为 ""。列表读取时兼从平台历史最后一条可见文本对账，
+          覆盖主动消息（宿主兜底落库行）未经过生成终态钩子的情况（对账只补摘要
+          不推进活动时刻；历史行早于索引活动时刻视为落库滞后，不覆盖已存摘要）；
+        - ``last_read_at``：阅读游标 ISO 时间；索引无该字段/为空时回退会话
+          ``updated_at``（视为已读到当前最后一条，旧数据不误标未读）。
     """
     sessions = await pipeline_bridge.platform_sessions_by_creator(context)
+    index = await _load_conversation_index(data_dir)
     items: list[dict] = []
     for row in sessions:
         session = row.get("session") if isinstance(row, dict) else getattr(row, "session", None)
@@ -279,17 +297,25 @@ async def list_conversations(context: Context, data_dir=None) -> list[dict]:
             continue
         conv = await get_conversation(context, cid)
         bound_persona_id = (getattr(conv, "persona_id", None) if conv is not None else None) or None
+        host_updated_at = _to_iso(getattr(session, "updated_at", None))
+        last_excerpt = await _refresh_excerpt_from_history(
+            context, data_dir, cid, index, allow_activity=False,
+        )
+        entry = index.get(cid) or {}  # 对账后重读（摘要刷新会更新内存 index）
+        updated_at = _later_iso(host_updated_at, str(entry.get("last_message_at") or ""))
         items.append(
             {
                 "cid": cid,
                 "title": (getattr(conv, "title", None) if conv is not None else None) or DEFAULT_TITLE,
                 "persona_id": await _effective_persona_id(context, cid, bound_persona_id),
-                "updated_at": _to_iso(getattr(session, "updated_at", None)),
-                "_sort_ts": _sort_ts(getattr(session, "updated_at", None)),
+                "updated_at": updated_at,
+                "last_excerpt": last_excerpt,
+                "last_read_at": str(entry.get("last_read_at") or "") or updated_at,
+                "_sort_ts": _sort_ts(updated_at),
             }
         )
 
-    legacy = await list_legacy_archives(data_dir)
+    legacy = await list_legacy_archives(data_dir, index=index)
     for item in legacy:
         items.append(item)
 
@@ -297,26 +323,204 @@ async def list_conversations(context: Context, data_dir=None) -> list[dict]:
     return items
 
 
-async def list_legacy_archives(data_dir) -> list[dict]:
-    """扫描 uistore 归档目录产出 legacy 会话项（v0.1.x 只读归档）。"""
+async def list_legacy_archives(data_dir, index: dict | None = None) -> list[dict]:
+    """扫描 uistore 归档目录产出 legacy 会话项（v0.1.x 只读归档）。
+
+    附 ``last_excerpt``（归档最后一条可见文本前 80 字）与 ``last_read_at``
+    （索引阅读游标；缺失/为空回退归档 ``updated_at`` 作为无未读基线）。
+    """
     if data_dir is None:
         return []
+    if index is None:
+        index = await _load_conversation_index(data_dir)
     archives = await uistore.list_archives(data_dir)
     items: list[dict] = []
     for archive in archives:
         text = str(archive.get("first_user_text") or "").strip()
+        updated_at = archive.get("updated_at") or _to_iso(None)
+        entry = index.get(archive["cid"]) or {}
         items.append(
             {
                 "cid": archive["cid"],
                 "title": text[:TITLE_MAX_LEN] if text else DEFAULT_TITLE,
                 "persona_id": None,
-                "updated_at": archive.get("updated_at") or _to_iso(None),
+                "updated_at": updated_at,
                 "busy": False,
                 "legacy": True,
+                "last_excerpt": uistore.normalize_excerpt(archive.get("last_text") or ""),
+                "last_read_at": str(entry.get("last_read_at") or "") or updated_at,
                 "_sort_ts": _sort_ts(archive.get("updated_at")),
             }
         )
     return items
+
+
+# ---------------------------------------------------------------------------
+# 会话摘要与阅读游标（social-ui-spec §6；索引落 uistore conversation_index.json）
+# ---------------------------------------------------------------------------
+
+
+async def _load_conversation_index(data_dir) -> dict:
+    """读会话摘要索引（data_dir 为 None/读失败时返回空 dict，不抛错）。"""
+    if data_dir is None:
+        return {}
+    try:
+        return await uistore.load_conversation_index(data_dir)
+    except Exception as exc:  # noqa: BLE001 —— 索引读失败不阻塞会话列表
+        logger.warning(f"[webui] 会话摘要索引读取失败（按空索引继续）: {exc}")
+        return {}
+
+
+EXCERPT_SCAN_PAGE_SIZE = 20  # 摘要回溯最近若干条可见文本（跳过纯附件空文本行）
+
+
+async def _latest_visible_row(context: Context, cid: str) -> tuple[str, str] | None:
+    """读平台历史最后一条有可见文本的 user/bot 行；无历史/读取失败返回 None。
+
+    取最近一页（``EXCERPT_SCAN_PAGE_SIZE`` 条，页内旧->新）从后向前找第一条
+    规范化后非空的 plain 文本，跳过纯媒体/空文本行。
+
+    Returns:
+        ``(text, created_at ISO)``（行缺时间字段时第二项为 ""）；无可见文本返回 None。
+    """
+    try:
+        rows = await pipeline_bridge.read_platform_history(context, cid, 1, EXCERPT_SCAN_PAGE_SIZE)
+    except Exception as exc:  # noqa: BLE001 —— 摘要刷新失败不抛
+        logger.warning(f"[webui] 会话摘要读平台历史失败（跳过刷新）cid={cid}: {exc}")
+        return None
+    if not rows:
+        return None
+    for row in reversed(rows):
+        content = getattr(row, "content", None)
+        if not isinstance(content, dict) or content.get("type") not in ("user", "bot"):
+            continue
+        parts = [part for part in (content.get("message") or []) if isinstance(part, dict)]
+        text = pipeline_bridge.collect_plain_text_from_message_parts(parts)
+        if uistore.normalize_excerpt(text):
+            created_at = getattr(row, "created_at", None)
+            return text, (_to_iso(created_at) if created_at else "")
+    return None
+
+
+async def _refresh_excerpt_from_history(
+    context: Context, data_dir, cid: str, index: dict, fallback_text: str = "",
+    touch_activity: bool = False, allow_activity: bool = True,
+) -> str:
+    """从平台历史最后一条可见文本同步摘要（持久化到索引并更新内存 index），返回摘要。
+
+    Args:
+        touch_activity: 本轮确有新消息落库的调用（生成终态等）传 True——即便摘要
+            文本与上次相同（重复回复）也推进 ``last_message_at``。
+        allow_activity: 该路径是否允许写活动时刻。列表对账传 False——只补写
+            摘要，绝不把 ``last_message_at`` 伪造成列表读取时刻（否则升级/索引
+            重建后所有老会话 updated_at 都变成 now，排序倒置、已读误标未读）。
+
+    历史行时间早于索引活动时刻时视为宿主落库滞后（如 watch 已记录新消息而
+    平台历史尚未落行）：不使用滞后历史覆盖已存摘要。
+    """
+    entry = index.get(cid) if isinstance(index, dict) else None
+    stored = str((entry or {}).get("last_excerpt") or "")
+    stored_activity = str((entry or {}).get("last_message_at") or "")
+    history = await _latest_visible_row(context, cid)
+    history_text, history_ts = history if history is not None else (None, "")
+    history_stale = bool(
+        history is not None
+        and stored_activity
+        and history_ts
+        and _sort_ts(history_ts) < _sort_ts(stored_activity)
+    )
+    if history_stale:
+        source = ""  # 历史滞后：保留已存摘要，不用旧行覆盖
+    else:
+        source = history_text if history_text is not None else fallback_text
+    excerpt = uistore.normalize_excerpt(source)
+    if not excerpt:
+        if touch_activity and data_dir is not None:
+            try:
+                updated = await uistore.touch_conversation_activity(data_dir, cid)
+                if isinstance(index, dict):
+                    index[cid] = updated
+            except Exception as exc:  # noqa: BLE001 —— 活动时刻写入失败不影响调用方
+                logger.warning(f"[webui] 会话活动时刻写入失败（忽略）cid={cid}: {exc}")
+        return stored
+    write_excerpt = excerpt != stored
+    if data_dir is not None and (write_excerpt or (allow_activity and touch_activity)):
+        try:
+            updated = await uistore.update_conversation_excerpt(
+                data_dir, cid, excerpt, touch_activity=allow_activity,
+            )
+            if isinstance(index, dict):
+                index[cid] = updated
+        except Exception as exc:  # noqa: BLE001 —— 摘要落盘失败不影响列表
+            logger.warning(f"[webui] 会话摘要索引写入失败（忽略）cid={cid}: {exc}")
+            if isinstance(index, dict) and write_excerpt:
+                index[cid] = {**(entry or {}), "last_excerpt": excerpt}
+    elif isinstance(index, dict) and write_excerpt:
+        index[cid] = {**(entry or {}), "last_excerpt": excerpt}
+    return excerpt
+
+
+async def refresh_conversation_excerpt(
+    context: Context, data_dir, cid: str, fallback_text: str = "",
+    touch_activity: bool = False,
+) -> str:
+    """更新某会话 ``last_excerpt``（生成终态/新消息落库后的轻量钩子；失败不抛）。
+
+    优先读平台历史最后一条 user/bot 可见文本（覆盖 bot 回复与主动消息落库）；
+    读不到历史时退回 ``fallback_text``（如本轮用户输入）；两者皆空则保留既有
+    摘要（纯附件消息不清空摘要）。``data_dir`` 为 None 时不落盘，仅返回摘要。
+    ``touch_activity``：生成终态等「本轮确有新消息落库」传 True，摘要未变也推进
+    索引 ``last_message_at``（刷新后未读/排序的数据源）；本钩子属真实事件路径，
+    摘要变化时也推进活动时刻。
+
+    Returns:
+        规范化后的摘要字符串（空串表示当前无可用摘要）。
+    """
+    if data_dir is None:
+        return uistore.normalize_excerpt(fallback_text)
+    index = await _load_conversation_index(data_dir)
+    try:
+        return await _refresh_excerpt_from_history(
+            context, data_dir, cid, index, fallback_text=fallback_text,
+            touch_activity=touch_activity, allow_activity=True,
+        )
+    except ValueError as exc:  # 非法 cid 防御（摘要刷新不炸调用方）
+        logger.warning(f"[webui] 会话摘要刷新跳过（非法 cid）: {exc}")
+        return ""
+
+
+async def mark_conversation_read(
+    context: Context, data_dir, cid: str, read_at: str | None = None
+) -> dict:
+    """标记某会话已读：更新阅读游标 ``last_read_at`` 并返回更新后的会话摘要项。
+
+    Args:
+        context: 宿主上下文。
+        data_dir: 插件数据目录（None 时仅返回内存态游标，不落盘，仅供测试）。
+        cid: 会话 id（宿主 platform_session 或 legacy 归档任一存在即有效）。
+        read_at: 可选 ISO8601 游标；None 用当前 UTC 时刻。
+
+    Returns:
+        会话摘要项（与 ``list_conversations`` 项同形：cid/title/persona_id/
+        updated_at/last_excerpt/last_read_at，legacy 项另含 busy/legacy；
+        宿主项的 busy/gen_id 由 routes 层并入）。
+
+    Raises:
+        ConversationNotFoundError: 会话不存在（-> 404）。
+    """
+    items = await list_conversations(context, data_dir)
+    item = next((i for i in items if i.get("cid") == cid), None)
+    if item is None:
+        raise ConversationNotFoundError(f"会话不存在: {cid}")
+    if data_dir is None:
+        item["last_read_at"] = read_at or uistore.now_iso()
+        return item
+    try:
+        entry = await uistore.mark_conversation_read(data_dir, cid, read_at)
+    except ValueError as exc:
+        raise ConversationNotFoundError(f"会话不存在: {cid}") from exc
+    item["last_read_at"] = str(entry.get("last_read_at") or "")
+    return item
 
 
 def _sort_ts(value) -> float:
@@ -331,6 +535,15 @@ def _sort_ts(value) -> float:
         except ValueError:
             return 0.0
     return 0.0
+
+
+def _later_iso(first: str, second: str) -> str:
+    """两个 ISO 时间取较晚者（空串/不可解析时退回另一侧）。"""
+    if not second:
+        return first
+    if not first:
+        return second
+    return second if _sort_ts(second) > _sort_ts(first) else first
 
 
 async def delete_conversation(context: Context, cid: str, data_dir=None) -> None:
@@ -354,6 +567,10 @@ async def delete_conversation(context: Context, cid: str, data_dir=None) -> None
         logger.info(f"[webui] legacy 归档会话删除（不触宿主）cid={cid}")
     if data_dir is not None:
         await uistore.clear_conversation(data_dir, cid)
+        try:
+            await uistore.clear_conversation_index_entry(data_dir, cid)
+        except Exception as exc:  # noqa: BLE001 —— 索引清理失败不影响会话删除
+            logger.warning(f"[webui] 会话摘要索引清理失败 cid={cid}: {exc}")
         try:
             removed = await attachment_service.delete_conversation_files(data_dir, cid)
             if removed:

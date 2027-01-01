@@ -1,38 +1,49 @@
 /**
- * layout.css — 应用外壳三栏布局（临床纸面风格）。
+ * layout.css — 应用外壳（单人社交布局：会话列表列 | 聊天主列 | 可开合资料抽屉）。
  *
- * 网格：
- *   顶栏 58px（跨全宽，半透纸面 + blur）
- *   行 2：侧栏 280px | 消息流列（内部 max-880 居中，方格纸底） | 右轨 52px
- *   行 3：输入区（跨 消息流列 + 右轨；侧栏保持通高）
- * 动效（纯 CSS）：加载屏淡出 400ms；侧栏折叠 140ms。
+ * 网格（桌面）：
+ *   列 1：会话列表列 280px（可折叠为 0）
+ *   列 2：聊天主列（顶栏 58px + 消息流 + 输入区）
+ *   列 3：资料抽屉列 0 / 300px（#app.profile-open 时展开）
+ * 已移除旧版右侧装饰数字轨（#right-rail）；顶栏接管入口按钮。
+ * 窄屏（<=900px）：单列；会话列表为左侧抽屉，资料抽屉为右侧覆盖滑出面板。
  */
 
 #app {
+  --sidebar-col: var(--sidebar-w);
+  --profile-col: 0px;
   display: grid;
-  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--rail-w);
+  grid-template-columns: var(--sidebar-col) minmax(0, 1fr) var(--profile-col);
   grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto;
   grid-template-areas:
-    "topbar topbar topbar"
-    "sidebar main rail"
-    "sidebar composer rail";
+    "sidebar topbar   profile"
+    "sidebar main     profile"
+    "sidebar composer profile";
   height: 100vh;
   height: 100dvh;
   width: 100%;
+  overflow: hidden;
   opacity: 0;
-  transition: opacity var(--t-slow) var(--ease-out);
+  transition:
+    opacity var(--t-slow) var(--ease-snap),
+    grid-template-columns var(--t-med) var(--ease-snap);
 }
 
 #app.app-ready {
   opacity: 1;
 }
 
-/* 侧栏折叠（W3）：折叠类挂 #app，桌面端首列收为 0 */
+/* 侧栏折叠（桌面首列收为 0，内容由 overflow 裁剪） */
 #app.app-sidebar-collapsed {
-  grid-template-columns: 0 minmax(0, 1fr) var(--rail-w);
+  --sidebar-col: 0px;
 }
 
-/* 消息流宽度自定义（W7 设置面板：normal 880 / wide 1080 / full 100%） */
+/* 资料抽屉开合：只改变列宽变量，不切换 grid-template-columns 选择器 */
+#app.profile-open {
+  --profile-col: var(--profile-w);
+}
+
+/* 消息流宽度自定义（设置面板：normal 880 / wide 1080 / full 100%） */
 #app.flow-wide {
   --flow-max: 1080px;
 }
@@ -41,241 +52,57 @@
   --flow-max: 100%;
 }
 
-/* 手机端抽屉遮罩基础态（W3）：桌面端恒不参与布局与渲染 */
-#sidebar-backdrop {
+/* 手机端抽屉遮罩基础态：桌面端不参与布局与渲染 */
+#sidebar-backdrop,
+#profile-backdrop {
   display: none;
 }
 
-/* ══ 顶栏 ══════════════════════════════════════════════ */
+/* ══ 顶栏（会话头 + 状态 + 操作钮；细节在 social.css） ═══ */
 
 #topbar {
   grid-area: topbar;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 14px 0 16px;
+  gap: 10px;
+  min-width: 0;
+  padding: 0 14px 0 14px;
   background: var(--bg-topbar);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line-border);
   position: relative;
   z-index: 30;
+  transition: background-color var(--t-med) var(--ease-snap), border-color var(--t-med) var(--ease-snap);
 }
 
-#topbar .brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-#topbar .brand > div {
-  min-width: 0;
-  overflow: hidden;
-}
-
-#topbar .brand img {
-  border: 1px solid var(--line-border);
-  background: var(--bg-card);
-  padding: 2px;
-}
-
-/* 深色主题 logo：<img> 由 app.js 换用 logo-mark-dark.svg（不用 filter 整体反相，
-   否则会把 img 的深底 --bg-card 反成白块并使信号橙偏色）；内联加载屏 SVG 直接改墨/字色 */
-html[data-theme="dark"] #loading-screen .ls-logo svg polygon {
+/* 深色/黑化加载屏内联 logo：直接改墨/字色（不做整体反相） */
+html[data-theme="dark"] #loading-screen .ls-logo svg polygon,
+html[data-theme="breach"] #loading-screen .ls-logo svg polygon {
   fill: rgba(242, 242, 238, 0.08);
 }
-html[data-theme="dark"] #loading-screen .ls-logo svg [stroke="#111111"] {
+
+html[data-theme="dark"] #loading-screen .ls-logo svg [stroke="#111111"],
+html[data-theme="breach"] #loading-screen .ls-logo svg [stroke="#111111"] {
   stroke: #F2F2EE;
 }
-html[data-theme="dark"] #loading-screen .ls-logo svg [fill="#111111"] {
+
+html[data-theme="dark"] #loading-screen .ls-logo svg [fill="#111111"],
+html[data-theme="breach"] #loading-screen .ls-logo svg [fill="#111111"] {
   fill: #F2F2EE;
 }
-html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
+
+html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"],
+html[data-theme="breach"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   fill: #B9B8B2;
 }
 
-#topbar .brand .brand-name {
-  font-family: var(--font-display);
-  font-size: 22px;
-  font-weight: 800;
-  line-height: 1;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-#topbar .brand .brand-sub {
-  font-family: var(--font-mono);
-  font-size: 8.5px;
-  line-height: 1.4;
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* 当前人格方框芯片（居中）：顶部 mono 小字 + 下方人格名 + 小方点 */
-#persona-indicator {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1px;
-  max-width: 40vw;
-  padding: 5px 14px 6px;
-  border: 1px solid var(--line-border);
-  background: var(--bg-bubble);
-  pointer-events: none;
-}
-
-#persona-indicator .pi-label {
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  line-height: 1.3;
-  letter-spacing: 0.22em;
-  color: var(--text-secondary);
-  text-transform: uppercase;
-}
-
-#persona-indicator .pi-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 40vw;
-}
-
-#persona-indicator .pi-name::after {
-  content: "";
-  flex: none;
-  width: 5px;
-  height: 5px;
-  background: var(--accent-signal);
-}
-
-#topbar .topbar-spacer {
-  flex: 1;
-}
-
-#topbar .topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* 方钮（零圆角细框；悬停反白） */
-.icon-btn {
-  width: 32px;
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--line-border);
-  border-radius: 0;
-  background: var(--bg-bubble);
-  color: var(--text-primary);
-  transition:
-    background-color var(--t-fast) var(--ease-out),
-    border-color var(--t-fast) var(--ease-out),
-    color var(--t-fast) var(--ease-out);
-}
-
-.icon-btn:hover {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-contrast);
-}
-
-.icon-btn:disabled {
-  background: transparent;
-  color: var(--text-disabled);
-  border-color: var(--line-border);
-}
-
-/* 连接状态芯片（圆形状态点 ≤10px 允许 50%） */
-.conn-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid var(--line-border);
-  border-radius: 0;
-  background: var(--bg-bubble);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--text-caption);
-  white-space: nowrap;
-}
-
-.conn-chip .conn-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--success);
-  flex: none;
-}
-
-.conn-chip.is-reconnecting .conn-dot {
-  background: var(--accent-signal);
-  animation: conn-pulse 1.1s ease-in-out infinite;
-}
-
-.conn-chip.is-offline .conn-dot {
-  background: var(--error);
-}
-
-@keyframes conn-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.25; }
-}
-
-/* 语言切换（仅 standalone 出现） */
-.locale-btn {
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid var(--line-border);
-  border-radius: 0;
-  background: var(--bg-bubble);
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.14em;
-  color: var(--text-caption);
-  transition:
-    background-color var(--t-fast) var(--ease-out),
-    border-color var(--t-fast) var(--ease-out),
-    color var(--t-fast) var(--ease-out);
-}
-
-.locale-btn:hover {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-contrast);
-}
-
-/* ══ 侧栏（外壳；内容样式在 components.css） ═══════════ */
+/* ══ 侧栏（会话列表列外壳；内容样式在 components.css） ═══ */
 
 #sidebar {
   grid-area: sidebar;
-  width: var(--sidebar-w);
+  min-width: 0;
+  width: 100%;
   background: var(--bg-panel);
   border-right: 1px solid var(--line-border);
   display: flex;
@@ -283,21 +110,10 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   overflow: hidden;
   position: relative;
   z-index: 20;
-  transition: width var(--t-fast) var(--ease-out);
 }
 
-/* 折叠：140ms 宽度过渡 */
 #sidebar.sidebar-collapsed {
-  width: 0;
-  border-right-width: 0;
-}
-
-#sidebar .sidebar-inner {
-  width: var(--sidebar-w);
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
+  border-right-color: transparent;
 }
 
 /* ══ 主列（消息流容器：极淡 64px 方格纸底纹） ══════════ */
@@ -314,9 +130,10 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
     linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
   background-size: 64px 64px;
   position: relative;
+  transition: background-color var(--t-med) var(--ease-snap);
 }
 
-/* 断线重连 / 流式不可用横幅插槽 */
+/* 断线重连 / 流式不可用 / 慢加载横幅插槽 */
 #banner-slot {
   position: absolute;
   top: 0;
@@ -334,7 +151,7 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   pointer-events: auto;
 }
 
-/* 消息滚动容器（内部 .message-flow max-880 居中在 chat.css） */
+/* 消息滚动容器（内部 .message-flow 居中，见 chat.css） */
 #chat-scroll {
   flex: 1;
   min-height: 0;
@@ -344,7 +161,7 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
 }
 
 /* 桌面端：滚动条槽位（8px）常驻，composer 右侧同步补等宽内边距，
-   使输入行与消息卡片在滚动条出现/消失时都保持同一左轴与宽度 */
+   使输入行与消息流在滚动条出现/消失时保持同一轴线 */
 @media (min-width: 901px) {
   #chat-scroll {
     scrollbar-gutter: stable;
@@ -355,122 +172,64 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   }
 }
 
-/* 会话切换：200ms 淡入 + 8px 上移 */
-#chat-scroll .switch-enter {
-  animation: switch-in var(--t-med) var(--ease-out);
+/* 会话切换：一次性 200ms 轻微进入（clip-path + 上移）；不给 .msg 挂动画 */
+#chat-scroll .message-flow.switch-enter {
+  animation: switch-in var(--t-med) var(--ease-snap) both;
 }
 
 @keyframes switch-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(6px);
+    clip-path: inset(0 0 2% 0);
   }
   to {
     opacity: 1;
     transform: translateY(0);
+    clip-path: inset(0 0 0 0);
   }
 }
 
-/* ══ 右轨（窄 52px：墨色序号 + mono 总数 + 小橙方块） ═══ */
-
-#right-rail {
-  grid-area: rail;
-  background: var(--bg-panel);
-  border-left: 1px solid var(--line-border);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  overflow: hidden;
-  position: relative;
-}
-
-#right-rail .rail-num {
-  font-family: var(--font-display);
-  font-size: 28px;
-  font-weight: 800;
-  line-height: 1;
-  color: var(--text-primary);
-  letter-spacing: 0.02em;
-  font-variant-numeric: tabular-nums;
-}
-
-#right-rail .rail-total {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.1em;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-#right-rail .rail-label {
-  font-family: var(--font-mono);
-  font-size: 8px;
-  letter-spacing: 0.22em;
-  color: var(--text-tertiary);
-  text-transform: uppercase;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line-border);
-  writing-mode: vertical-rl;
-}
-
-/* 右轨底纹：与主区一致的 1px 方格线（去掉 halftone 点阵残留） */
-#right-rail .rail-deco {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: 0.6;
-  background-image:
-    linear-gradient(var(--grid-line) 1px, transparent 1px),
-    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
-  background-size: 32px 32px;
-}
-
-/* 右轨底部小橙方块 */
-#right-rail::after {
-  content: "";
-  position: absolute;
-  bottom: 18px;
-  left: 50%;
-  width: 6px;
-  height: 6px;
-  transform: translateX(-50%);
-  background: var(--accent-signal);
-}
-
-#right-rail .rail-content {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-}
-
-/* ══ 输入区（外壳；内容样式在 components.css） ═════════ */
+/* ══ 输入区外壳（内容样式在 components.css） ═══════════ */
 
 #composer {
   grid-area: composer;
   background: var(--bg-panel);
-  border-top: 1px solid var(--line-divider);
+  border-top: 1px solid var(--line-border);
   min-height: 0;
+  transition: background-color var(--t-med) var(--ease-snap);
 }
 
-/* ══ 加载屏（暖纸面 + 墨色进度条 + mono 微字） ═════════ */
+/* ══ 资料抽屉外壳（内容样式在 components.css） ═════════ */
+
+#profile-drawer {
+  grid-area: profile;
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--line-border);
+  position: relative;
+  z-index: 25;
+}
+
+#app:not(.profile-open) #profile-drawer {
+  border-left-color: transparent;
+}
+
+/* ══ 加载屏（朴素进度条：静态 logo + 细框进度条 + mono 状态） ══ */
 
 #loading-screen {
   position: fixed;
   inset: 0;
   z-index: 100;
   background: var(--bg-loading);
+  color: var(--text-primary);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  transition: opacity var(--t-slow) var(--ease-out), visibility var(--t-slow);
+  transition: opacity var(--t-slow) var(--ease-snap), visibility var(--t-slow);
 }
 
 #loading-screen.is-done {
@@ -484,7 +243,7 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   flex-direction: column;
   align-items: center;
   gap: 12px;
-  margin-bottom: 96px;
+  margin-bottom: 88px;
 }
 
 #loading-screen .ls-logo img,
@@ -495,20 +254,30 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
 
 #loading-screen .ls-logo .ls-sub {
   font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.36em;
+  font-size: 9px;
+  letter-spacing: 0.34em;
   text-transform: uppercase;
   color: var(--text-caption);
   padding: 3px 10px 3px 14px;
-  border: 1px solid var(--line-divider);
+  border: 1px solid var(--line-border);
 }
 
-/* 细边框进度条：暖白透明底轨 + 墨色填充 + 顶端小橙端点 */
+#loading-screen .ls-logo .ls-stamp {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  background: var(--ink);
+  color: var(--ink-contrast);
+}
+
+/* 通长 1px 细框进度条：墨色填充 + 末端小橙块 */
 #loading-screen .ls-bar {
   position: absolute;
   left: 4vw;
   right: 4vw;
-  bottom: 18vh;
+  bottom: 16vh;
   height: 10px;
   background: var(--bg-bubble);
   border: 1px solid var(--ink);
@@ -522,7 +291,7 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   width: 0%;
   background: var(--ink);
   overflow: hidden;
-  transition: width 240ms var(--ease-out);
+  transition: width 220ms var(--ease-snap);
 }
 
 #loading-screen .ls-bar .ls-bar-fill::after {
@@ -531,7 +300,7 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   top: 0;
   right: 0;
   bottom: 0;
-  width: 6px;
+  width: 8px;
   background: var(--accent-signal);
 }
 
@@ -539,13 +308,13 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(18vh - 34px);
+  bottom: calc(16vh - 34px);
   display: inline-flex;
   align-items: center;
   gap: 10px;
   font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.18em;
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
   color: var(--text-caption);
   text-transform: uppercase;
   white-space: nowrap;
@@ -553,22 +322,51 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
 
 #loading-screen .ls-status::before {
   content: "";
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
   background: var(--accent-signal);
   flex: none;
+}
+
+#loading-screen .ls-status.is-error {
+  color: var(--error-text);
 }
 
 #loading-screen .ls-status.is-error::before {
   background: var(--error);
 }
 
-/* boot 失败终态（v0.5.0 条目5）：「加载不成功」提示下方挂刷新重试按钮 */
+#loading-screen .ls-skip {
+  position: absolute;
+  right: 4vw;
+  bottom: calc(16vh - 34px);
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-border);
+  border-radius: 0;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  transition:
+    background-color var(--t-fast) var(--ease-snap),
+    border-color var(--t-fast) var(--ease-snap),
+    color var(--t-fast) var(--ease-snap);
+}
+
+#loading-screen .ls-skip:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-contrast);
+}
+
 #loading-screen .ls-retry {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(18vh - 84px);
+  bottom: calc(16vh - 86px);
 }
 
 #loading-screen .ls-retry .btn-primary {
@@ -579,8 +377,8 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   position: absolute;
   bottom: 22px;
   font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.16em;
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
   color: var(--text-secondary);
   text-transform: uppercase;
 }
@@ -594,7 +392,7 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   color: var(--text-caption);
 }
 
-/* ══ 全屏遮罩层通用（对话框/灯箱/登录，样式在 components.css） ══ */
+/* ══ 全屏遮罩层通用（对话框/灯箱/登录/档案选择） ════════ */
 
 .overlay-root {
   position: fixed;
@@ -603,8 +401,9 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 16px;
   background: var(--mask);
-  animation: overlay-in var(--t-fast) var(--ease-out);
+  animation: overlay-in var(--t-fast) var(--ease-snap);
 }
 
 .overlay-root.overlay-deep {
@@ -618,24 +417,18 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
   to { opacity: 1; }
 }
 
-/* ══ 窄视口（手机端竖屏，W3）══════════════════════════════ */
+/* ══ 窄视口（<=900px）：单列 + 会话抽屉 + 资料抽屉覆盖滑出 ══ */
+
 @media (max-width: 900px) {
   #app,
-  #app.app-sidebar-collapsed {
+  #app.app-sidebar-collapsed,
+  #app.profile-open {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) minmax(0, 1fr) auto;
     grid-template-areas:
       "topbar"
       "main"
       "composer";
-  }
-
-  /* 顶栏中央人格指示器在窄屏与状态徽标重叠；人格名在抽屉内已展示 */
-  #persona-indicator {
-    display: none;
-  }
-
-  #right-rail {
-    display: none;
   }
 
   #sidebar {
@@ -646,24 +439,18 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
     z-index: 45;
     width: var(--sidebar-w);
     max-width: 84vw;
+    border-right: 1px solid var(--line-border);
     transform: translateX(-104%);
-    transition: transform var(--t-fast) var(--ease-out);
+    transition: transform var(--t-med) var(--ease-snap);
     box-shadow: 6px 0 0 var(--shadow-hard);
   }
 
   /* 抽屉展开（非折叠态）：滑入 */
-  #app:not(.app-sidebar-collapsed) #sidebar,
-  #app:not(.app-sidebar-collapsed) #sidebar.sidebar-collapsed {
+  #app:not(.app-sidebar-collapsed) #sidebar {
     transform: translateX(0);
-    width: var(--sidebar-w);
-    border-right-width: 1px;
+    border-right-color: var(--line-border);
   }
 
-  #sidebar.sidebar-collapsed {
-    transition: transform var(--t-fast) var(--ease-out);
-  }
-
-  /* 抽屉展开时的遮罩：点击空白收起（app.js 绑定） */
   #sidebar-backdrop {
     position: fixed;
     top: var(--topbar-h);
@@ -673,10 +460,63 @@ html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
     z-index: 44;
     background: var(--mask-deep);
     display: none;
-    animation: overlay-in var(--t-fast) var(--ease-out);
+    animation: overlay-in var(--t-fast) var(--ease-snap);
   }
 
   #app:not(.app-sidebar-collapsed) #sidebar-backdrop {
     display: block;
+  }
+
+  /* 资料抽屉：窄屏覆盖滑出，不占网格列（不挤压主列） */
+  #profile-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(var(--profile-w), 88vw);
+    z-index: 60;
+    border-left: 1px solid var(--line-border);
+    background: var(--bg-panel);
+    transform: translateX(101%);
+    transition: transform var(--t-med) var(--ease-snap);
+    box-shadow: -6px 0 0 var(--shadow-hard);
+  }
+
+  #app:not(.profile-open) #profile-drawer {
+    border-left-color: var(--line-border);
+  }
+
+  #app.profile-open #profile-drawer {
+    transform: translateX(0);
+  }
+
+  #profile-drawer .pd-inner {
+    width: 100%;
+  }
+
+  #profile-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 59;
+    background: var(--mask);
+    display: none;
+    animation: overlay-in var(--t-fast) var(--ease-snap);
+  }
+
+  #app.profile-open #profile-backdrop {
+    display: block;
+  }
+}
+
+/* ══ 减少动效：禁用所有循环动画与位移过渡 ═══════════════ */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+    will-change: auto !important;
   }
 }

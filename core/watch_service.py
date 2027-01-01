@@ -41,7 +41,7 @@ from pathlib import Path
 
 from astrbot.api import logger
 
-from . import pipeline_bridge, sse
+from . import pipeline_bridge, sse, uistore
 
 # 会话池刷新间隔：WatchStream 周期性重扫 platform_sessions_by_creator，
 # 为新建会话补建 watch（会话数少、单用户共享池，DB 调用代价可忽略）
@@ -195,9 +195,13 @@ async def consume_watch_queue(
             frame_type = payload.get("type")
             if frame_type == "complete":
                 # 消息边界：聚合段定稿为独立消息（无内容则不产空消息）
-                if _flush_watch_message(accumulator, pending_metas, cid, append):
+                message = _flush_watch_message(accumulator, pending_metas, cid, append)
+                if message:
                     accumulator = pipeline_bridge.BotMessageAccumulator()
                     pending_metas = []
+                    # 主动消息活动时刻：宿主 session.updated_at 不随消息更新，必须
+                    # 由插件索引记录真实活动（刷新后未读派生/排序的数据源）
+                    await _record_watch_activity(data_dir, cid, message)
                 continue
             data = payload.get("data", "")
             if frame_type == "plain" and payload.get("chain_type") is None:
@@ -227,15 +231,15 @@ async def consume_watch_queue(
         pipeline_bridge.remove_back_queue(request_id)
 
 
-def _flush_watch_message(accumulator, pending_metas: list[dict], cid: str, append) -> bool:
+def _flush_watch_message(accumulator, pending_metas: list[dict], cid: str, append) -> dict | None:
     """把聚合段定稿为一条 ``watch_message`` 事件（有内容才产事件）。
 
     Returns:
-        是否产出了消息（调用方据此决定是否重置累积器）。
+        产出的消息 dict；无内容返回 None（调用方据此决定是否重置累积器）。
     """
     parts = accumulator.build_message_parts(include_pending_tool_calls=True)
     if not accumulator.has_content():
-        return False
+        return None
     message: dict = {
         # 本地 id：宿主落库行 id 插件不可知，前端以页 1 整页替换自愈去重
         "id": f"w_{uuid.uuid4().hex}",
@@ -246,7 +250,22 @@ def _flush_watch_message(accumulator, pending_metas: list[dict], cid: str, appen
     if pending_metas:
         message["attachments"] = [dict(meta) for meta in pending_metas if isinstance(meta, dict)]
     append("watch_message", {"cid": cid, "message": message})
-    return True
+    return message
+
+
+async def _record_watch_activity(data_dir: Path | None, cid: str, message: dict) -> None:
+    """主动消息上屏后写会话索引活动（摘要 + ``last_message_at``；失败仅告警）。"""
+    if data_dir is None:
+        return
+    text = str(message.get("text") or "")
+    try:
+        if text.strip():
+            await uistore.update_conversation_excerpt(data_dir, cid, text, ts=message.get("ts"))
+        else:
+            # 纯附件主动消息：无可写摘要，只推进活动时刻
+            await uistore.touch_conversation_activity(data_dir, cid, ts=message.get("ts"))
+    except Exception as exc:  # noqa: BLE001 —— 索引写入失败不影响 watch 消费
+        logger.warning(f"[webui] watch 会话活动写入失败（忽略）cid={cid}: {exc}")
 
 
 async def iter_watch_events(stream: WatchStream):

@@ -8,10 +8,11 @@
     GET    health                    连通性探测
     GET    config                    前端展示配置（user_display_name、streaming_response）
     GET    personas                  人格列表（id、名称、system_prompt 摘要、工具、默认）
-    GET    conversations             会话列表（cid、title、persona_id、updated_at、busy、gen_id、legacy?）
+    GET    conversations             会话列表（cid、title、persona_id、updated_at、last_excerpt、last_read_at、busy、gen_id、legacy?）
     POST   conversations             新建 {persona_id, title?} -> {cid}
     DELETE conversations/<cid>       删除会话（宿主级联 / legacy 归档分支）
     POST   conversations/<cid>/delete  同上（bridge SDK 无 DELETE 方法的等价别名）
+    POST   conversations/<cid>/read  标记会话已读（可选 {read_at?}）-> {ok, conversation}
     GET    history/<cid>             历史分页 ?page=&size=（page=1 最新一页；legacy 响应附 legacy:true）
     POST   send                      {cid, text, file_ids[]} -> {gen_id}；409 见契约
     POST   stop/<gen_id>             中止生成（先落终态 stopped 再优雅中止）
@@ -40,6 +41,7 @@
 
 import asyncio
 import functools
+from datetime import datetime
 from pathlib import Path
 
 from astrbot.api import logger
@@ -143,6 +145,45 @@ async def _json_body() -> dict:
     return body
 
 
+def _valid_cid(cid: str) -> str:
+    """路径参数 cid 防御校验：非空、无路径分隔符/``..``；非法抛 400 invalid_request。"""
+    value = cid if isinstance(cid, str) else ""
+    if not value.strip() or "/" in value or "\\" in value or value in (".", ".."):
+        raise chat_service.SendRejected(400, "invalid_request", f"非法会话 id: {cid!r}")
+    return value.strip()
+
+
+def _attach_busy(item: dict) -> dict:
+    """会话摘要/列表项并入实时 busy 与 gen_id（legacy 项恒 busy=false / gen_id=null）。"""
+    if item.get("legacy"):
+        item["busy"] = False  # legacy 归档只读，不存在进行中生成
+        item["gen_id"] = None
+        return item
+    gen_id = chat_service.active_generation_id(item["cid"])
+    item["busy"] = gen_id is not None
+    item["gen_id"] = gen_id
+    return item
+
+
+async def _optional_read_at() -> str | None:
+    """读可选请求体 ``{"read_at": ISO8601}``；空体/缺省/空串返回 None，非法 400。"""
+    body = await request.json(default=None)
+    if body is None:
+        return None
+    if not isinstance(body, dict):
+        raise chat_service.SendRejected(400, "invalid_request", "请求体不是合法 JSON 对象")
+    value = body.get("read_at")
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise chat_service.SendRejected(400, "invalid_request", "read_at 必须为 ISO8601 字符串")
+    try:
+        datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise chat_service.SendRejected(400, "invalid_request", "read_at 不是合法 ISO8601 时间") from exc
+    return value
+
+
 def _query_int(query, key: str, default: int) -> int:
     """读查询参数 int（转换失败/缺省回默认值）。"""
     try:
@@ -210,6 +251,12 @@ def register_routes(plugin: Star) -> None:
         "删除会话（bridge SDK 无 DELETE 方法的等价别名）",
         handle_delete_conversation,
     )
+    _reg(
+        "conversations/<cid>/read",
+        ["POST"],
+        "标记会话已读（更新阅读游标并返回更新后的会话摘要）",
+        handle_mark_conversation_read,
+    )
     _reg("history/<cid>", ["GET"], "富历史分页", handle_history)
     _reg("send", ["POST"], "发送消息并创建流式生成任务", handle_send)
     _reg("stop/<gen_id>", ["POST"], "中止生成任务", handle_stop)
@@ -260,21 +307,18 @@ async def handle_personas(plugin: Star):
 
 @_endpoint
 async def handle_list_conversations(plugin: Star):
-    """GET conversations —— 会话列表（updated_at 降序；宿主项并入 busy/gen_id）。
+    """GET conversations —— 会话列表（updated_at 降序；每项含摘要与阅读游标）。
 
+    每项字段：``{cid, title, persona_id, updated_at, last_excerpt, last_read_at,
+    busy, gen_id}``（legacy 项另含 ``legacy: true`` 且 busy=false/gen_id=null）。
     ``gen_id = chat_service.active_generation_id(cid)``（单次扫描同时产出 busy，
     避免两次遍历任务表）；后台回复恢复的数据源：前端刷新/重连后按 gen_id 重
-    订阅 SSE。legacy 项恒 ``busy=false`` / ``gen_id=null``。
+    订阅 SSE。``last_excerpt`` 为最后一条用户/bot 可见文本前 80 字（空白折叠，
+    无消息为 ""）；``last_read_at`` 为阅读游标 ISO 时间（缺失回退 updated_at）。
     """
     items = await conversation_service.list_conversations(plugin.context, plugin.data_dir())
     for item in items:
-        if item.get("legacy"):
-            item["busy"] = False  # legacy 归档只读，不存在进行中生成
-            item["gen_id"] = None
-            continue
-        gen_id = chat_service.active_generation_id(item["cid"])
-        item["busy"] = gen_id is not None
-        item["gen_id"] = gen_id
+        _attach_busy(item)
     return json_response({"conversations": items})
 
 
@@ -313,6 +357,26 @@ async def handle_delete_conversation(plugin: Star, cid: str):
     await chat_service.cancel_generation_tasks(cid, wait=True)
     await conversation_service.delete_conversation(plugin.context, cid, plugin.data_dir())
     return json_response({"ok": True})
+
+
+@_endpoint
+async def handle_mark_conversation_read(plugin: Star, cid: str):
+    """POST conversations/<cid>/read —— 更新会话阅读游标并返回更新后的会话摘要。
+
+    路径参数 cid 精确单段（空白/非法 -> 400 invalid_request）；宿主无会话且无
+    legacy 归档 -> 404 not_found。请求体可省略；可选 JSON ``{"read_at":
+    "<ISO8601>"}`` 指定游标时刻（缺省服务器当前 UTC 时刻；类型/格式非法 400）。
+    响应：``{"ok": true, "conversation": {cid, title, persona_id, updated_at,
+    last_excerpt, last_read_at, busy, gen_id, legacy?}}``（与 GET conversations
+    列表项同形）。
+    """
+    cid_value = _valid_cid(cid)
+    read_at = await _optional_read_at()
+    item = await conversation_service.mark_conversation_read(
+        plugin.context, plugin.data_dir(), cid_value, read_at=read_at
+    )
+    _attach_busy(item)
+    return json_response({"ok": True, "conversation": item})
 
 
 @_endpoint

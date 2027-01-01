@@ -174,6 +174,43 @@ function safeJson(value) {
   }
 }
 
+/* ══ 剪贴板复制（消息操作条 / 资料抽屉通讯记录副本共用） ══ */
+
+/**
+ * 复制纯文本到剪贴板：navigator.clipboard 优先；不可用/被拒时退回隐藏 textarea
+ * + document.execCommand("copy")（沙箱 iframe 无 allow-same-origin 下 clipboard
+ * API 可能被拒）。绝不抛错，返回是否成功。
+ * @param {string} text
+ * @returns {Promise<boolean>}
+ */
+export async function copyText(text) {
+  const value = String(text ?? "");
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    /* 权限被拒 → 走 execCommand 兜底 */
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "0";
+    area.style.left = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+    area.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
 /* ══ 页内自绘确认框（沙箱无 confirm） ═══════════════════ */
 
 /**
@@ -471,11 +508,12 @@ export function openSettingsPanel({ store, t }) {
     );
   }
 
-  /** 主题模式分段选择（light / dark / auto），即时生效并持久化。 */
+  /** 主题模式分段选择（light / dark / breach / auto），即时生效并持久化。 */
   function themeRow() {
     const options = [
       { value: "light", label: t("theme.light", "浅色纸面") },
       { value: "dark", label: t("theme.dark", "深色仪器") },
+      { value: "breach", label: t("theme.breach", "黑化档案") },
       { value: "auto", label: t("theme.auto", "跟随宿主") },
     ];
     const seg = el("div", { class: "sp-seg" });
@@ -485,6 +523,7 @@ export function openSettingsPanel({ store, t }) {
       seg.replaceChildren(...options.map((opt) => el("button", {
         class: `sp-seg-btn${active === opt.value ? " is-active" : ""}`,
         type: "button",
+        "data-theme-option": opt.value,
         text: opt.label,
         onclick: () => {
           store.updateUiSettings({ themeMode: opt.value });
@@ -526,14 +565,14 @@ export function openSettingsPanel({ store, t }) {
       section(
         t("settings.section.theme", "主题 / Theme"),
         themeRow(),
-        el("div", { class: "sc-hint", text: t("settings.themeHint", "浅色纸面为默认主题；深色仪器适配暗光环境；跟随宿主读取宿主当前明暗。") }),
+        el("div", { class: "sc-hint", text: t("settings.themeHint", "浅色纸面为默认主题；深色仪器适配暗光环境；黑化档案为高对比暗黑风格；跟随宿主读取宿主当前明暗。") }),
       ),
       section(
         t("settings.section.avatars", "头像"),
         switchRow("settings.showAvatars", "显示消息头像", "showAvatars"),
         avatarRow("settings.avatarUser", "用户头像", "avatarUser"),
         avatarRow("settings.avatarAssistant", "AI 头像", "avatarAssistant"),
-        el("div", { class: "sc-hint", text: t("settings.avatarHint", "头像默认隐藏；未上传时 AI 显示人格名首字徽标，用户显示图标。") }),
+        el("div", { class: "sc-hint", text: t("settings.avatarHint", "社交模式默认显示头像；未上传时 AI 显示统一几何徽标（所有会话一致），用户显示图标。") }),
       ),
       section(
         t("settings.section.layout", "布局"),

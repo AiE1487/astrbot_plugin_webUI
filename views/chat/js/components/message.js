@@ -13,12 +13,15 @@
  *   tools[].result 提取映射，markdown.js options.refs 消费），正文引用过的来源
  *   另以 chips 脚注列出；流式期间映射随 tool_result 增量重建、脚注随 100ms 合帧
  *   同步（refs 只随 text_delta 进入正文，无需独立节流通道）；
- * - 可选头像（uiSettings.showAvatars，默认关闭）：AI 用人格头像/人格名首字徽标，
- *   用户用自定义头像/图标；时间戳与 TOKENS 用量可经设置面板开关；
- * - 段合并行拆分（v0.6.0）：消息带 segments 元数据（≥2 段）时拆为 N 个段气泡
- *   （一段一条，id = m_<行id>:<index>，整轮修饰挂末段），与 live 终态段气泡
- *   精确衔接；v0.6.1 起 user 消息（合并发送的多段输入）同样按显式 segments
- *   拆泡（绝不按换行反推），只拆显式数组、queued 预览卡不受影响；
+ * - 社交骨架（avatar.js 全局统一头像，showAvatars 默认开启）：AI 靠左（外侧
+ *   头像槽 + .msg-card）、用户靠右（外侧头像槽 + .msg-bubble），同一角色相邻
+ *   <5 分钟连续分组（后续条目隐藏头像与 meta，头像槽留空占位）；消息操作条
+ *   （复制 / 引用）挂在 .msg 行内、.msg-surface 之外；富内容加 .msg-main.msg-wide；
+ * - 段合并行拆分（v0.6.0 assistant / v0.6.1 user）：消息带显式 segments 元数据
+ *   （≥2 段）时拆为 N 个段气泡（id = m_<行id>:<index>，整轮修饰挂末段），并包进
+ *   .seg-group（SEG 微标始终可见）；流式终态/临时段气泡（segmentTotal>=2 且无
+ *   segments 数组）在 renderAll 中按同源键 + 同 ts 连续合并进同一个 .seg-group；
+ *   queued 预览卡每项本就独立、不受拆分影响；
  * - 无会话空态仅提示「暂无对话」（默认人格自动建会话，无需选人格组件）；
  * - 历史分页向上 prepend（页+1），滚动位置保持。
  */
@@ -26,13 +29,61 @@
 import { el, icon } from "../icons.js";
 import { renderMarkdown, placeCursorAtEnd, safeUrl } from "../markdown.js";
 import { collectSearchSources, collectUsedRefs } from "../refs.js";
-import { createToolGroup, createToolPanel, formatSize, openLightbox, toast } from "./panels.js";
+import { createToolGroup, createToolPanel, formatSize, openLightbox, toast, copyText } from "./panels.js";
+import { buildAvatar } from "./avatar.js";
+
+/** 同一角色相邻消息合并为一组的最大时间间隔。 */
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
 /** @param {string} iso */
 function hhmm(iso) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * 连续消息分组判定（<5 分钟同角色相邻视为同组；流式/占位/队列始终开新组）。
+ * @param {{role?: string, ts?: string}|null} prevMeta
+ * @param {any} nextMsg
+ */
+function canGroupWith(prevMeta, nextMsg) {
+  if (!prevMeta || !nextMsg) return false;
+  if (nextMsg.streaming || nextMsg.pendingPoll || nextMsg.queued) return false;
+  if (prevMeta.role !== nextMsg.role) return false;
+  const a = Date.parse(prevMeta.ts || "");
+  const b = Date.parse(nextMsg.ts || "");
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  const d = b - a;
+  return d >= 0 && d < GROUP_WINDOW_MS;
+}
+
+/**
+ * 富内容宽卡豁免（.msg-main.msg-wide）：代码块 / 表格 / 块级公式 / 工具面板 /
+ * 搜索来源卡 / 图片附件 / 正文超过约 360 字。
+ * @param {any} msg
+ * @param {HTMLElement|null} [surface]
+ */
+function isWideMessage(msg, surface = null) {
+  if (String(msg?.text ?? "").length > 360) return true;
+  if (Array.isArray(msg?.tools) && msg.tools.length > 0) return true;
+  if (Array.isArray(msg?.attachments) && msg.attachments.some((item) => item?.kind === "image")) return true;
+  if (surface && surface.querySelector(".md-code, .md-table, .math-block, .msg-sources .ms-chip, .msg-attachments .attach-thumb")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 分段气泡同源键（id 去掉末尾段序号）：m_<rowId>:<index> → m_<rowId>；
+ * seg:<genId>:<index> → seg:<genId>。非分段 id 返回 ""。
+ * @param {any} msg
+ * @returns {string}
+ */
+function segmentSourceKey(msg) {
+  const id = String(msg?.id ?? "");
+  const index = id.lastIndexOf(":");
+  return index > 0 ? id.slice(0, index) : "";
 }
 
 /**
@@ -251,24 +302,11 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
   }
 
   /**
-   * 头像（W6，默认关闭）：自定义头像图优先；否则 AI 用人格名首字徽标、用户用图标。
+   * 头像（全局统一，avatar.js）：AI 用统一几何徽标/全局头像，用户用图标/全局头像。
    * @param {boolean} isUser
    */
-  function buildAvatar(isUser) {
-    const settings = store.state.uiSettings ?? {};
-    const url = isUser ? settings.avatarUser : settings.avatarAssistant;
-    const avatar = el("span", { class: `msg-avatar${isUser ? " is-user" : " is-assistant"}` });
-    if (url) {
-      avatar.appendChild(el("img", { src: String(url), alt: "" }));
-      return avatar;
-    }
-    if (isUser) {
-      avatar.appendChild(icon("user", { size: 15 }));
-      return avatar;
-    }
-    const initial = (assistantLabel() || "?").trim().charAt(0).toUpperCase();
-    avatar.appendChild(el("span", { class: "msg-avatar-fallback", text: initial || "AI" }));
-    return avatar;
+  function avatarFor(isUser) {
+    return buildAvatar(isUser ? "user" : "assistant", store.state.uiSettings ?? {});
   }
 
   /** @param {any} meta 附件元数据（契约 upload 响应 / 富历史 attachments 项） */
@@ -387,32 +425,49 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
 
   /**
    * @param {any} msg 归一化消息或流式合成视图
+   * @param {{grouped?: boolean, segItem?: boolean}} [ctx]
+   *        grouped=true 为连续分组后续条目（不渲染头像、CSS 隐藏 meta）；
+   *        segItem=true 为分段条目（`.seg-item`，meta 与 SEG 微标始终可见）
    */
-  function buildMessage(msg) {
+  function buildMessage(msg, ctx = {}) {
     const isUser = msg.role === "user";
     const settings = store.state.uiSettings ?? {};
     const showAvatars = Boolean(settings.showAvatars);
-    const wrap = el("div", { class: `msg ${isUser ? "is-user" : "is-assistant"}${showAvatars ? " has-avatars" : ""}` });
-    if (showAvatars) wrap.appendChild(buildAvatar(isUser));
+    const grouped = Boolean(ctx.grouped);
+    const segItem = Boolean(ctx.segItem);
+    const wrap = el("div", {
+      class: `msg ${isUser ? "is-user" : "is-assistant"}${showAvatars ? " has-avatars" : ""}${grouped ? " is-grouped" : " is-group-head"}${segItem ? " seg-item" : ""}`,
+      "data-msg-id": String(msg.id ?? ""),
+      "data-role": isUser ? "user" : "assistant",
+      "data-seg-index": segItem && Number.isInteger(msg.segmentIndex) ? String(msg.segmentIndex) : undefined,
+    });
+    // 外侧头像占位槽（依角色分边：AI 左 / 用户右；分组后续条目留空占位保持气泡轴对齐）
+    const avatarSlot = el("div", { class: "msg-avatar-slot" });
+    if (showAvatars && !grouped) avatarSlot.appendChild(avatarFor(isUser));
+    wrap.appendChild(avatarSlot);
 
     const main = el("div", { class: "msg-main" });
     wrap.appendChild(main);
 
-    // ── 统一 meta 行：角色印章 + 段序/时间 + 待合并徽标与移除钮（两种角色同位置） ──
+    // ── 统一 meta 行：角色标签 + 段序/时间 + 待合并徽标与移除钮（两种角色同位置） ──
     const metaChildren = [
       el("span", { class: "msg-role-tag", text: isUser ? userLabel() : assistantLabel() }),
     ];
     const metaSubParts = [];
+    let segTitle = "";
     if (Number.isInteger(msg.segmentIndex) && Number.isInteger(msg.segmentTotal) && msg.segmentTotal >= 2) {
       metaSubParts.push(t("msg.segment", "SEG {index}/{total}")
         .replace("{index}", String(msg.segmentIndex).padStart(2, "0"))
         .replace("{total}", String(msg.segmentTotal).padStart(2, "0")));
+      segTitle = t("msg.segConnector", "分段 {index}/{total}")
+        .replace("{index}", String(msg.segmentIndex))
+        .replace("{total}", String(msg.segmentTotal));
     }
     if (settings.showTimestamps !== false && hhmm(msg.ts)) {
       metaSubParts.push(hhmm(msg.ts));
     }
     if (metaSubParts.length > 0) {
-      metaChildren.push(el("span", { class: "msg-meta-sub", text: metaSubParts.join(" · ") }));
+      metaChildren.push(el("span", { class: "msg-meta-sub", text: metaSubParts.join(" · "), title: segTitle || undefined }));
     }
     if (msg.queued) {
       metaChildren.push(el("span", { class: "msg-queued-badge", text: t("composer.queuedBadge", "待合并") }));
@@ -431,7 +486,7 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     }
     main.appendChild(el("div", { class: "msg-meta" }, metaChildren));
 
-    // ── 统一 surface（用户保留 .msg-bubble，助手保留 .msg-card；几何与宽度完全一致） ──
+    // ── 统一 surface（用户保留 .msg-bubble，助手保留 .msg-card；承载容器不可改名） ──
     const surface = el("div", { class: `msg-surface ${isUser ? "msg-bubble" : "msg-card"}` });
     main.appendChild(surface);
 
@@ -592,6 +647,51 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
         };
       }
     }
+
+    // 富内容宽卡豁免（.msg-main.msg-wide）：代码/表格/公式/工具/来源/图片/长文
+    const wide = isWideMessage(msg, surface);
+    main.dataset.wideBase = wide ? "1" : "0";
+    main.classList.toggle("msg-wide", wide);
+
+    // 悬停/聚焦操作条（外侧，surface 之外）：仅静态消息（非流式/占位/队列）挂载
+    const canAct = !msg.streaming && !msg.pendingPoll && !msg.queued && String(msg.text ?? "").length > 0;
+    if (canAct) {
+      const senderName = isUser ? userLabel() : assistantLabel();
+      wrap.appendChild(el("div", {
+        class: "msg-actions",
+        role: "group",
+        "aria-label": t("msg.actionBarLabel", "消息操作"),
+      },
+        el("button", {
+          class: "ma-btn",
+          type: "button",
+          "data-action": "copy",
+          "data-testid": "msg-copy",
+          "aria-label": t("msg.copy", "复制"),
+          title: t("msg.copy", "复制"),
+          onclick: async () => {
+            const ok = await copyText(String(msg.text ?? ""));
+            toast(ok ? t("msg.copied", "已复制") : t("msg.copyFailed", "复制失败"), ok ? "success" : "error");
+          },
+        }, icon("copy", { size: 13 })),
+        el("button", {
+          class: "ma-btn",
+          type: "button",
+          "data-action": "quote",
+          "data-testid": "msg-quote",
+          "aria-label": t("msg.quote", "引用"),
+          title: t("msg.quote", "引用"),
+          onclick: () => {
+            store.setQuotePreview?.({
+              text: String(msg.text ?? ""),
+              role: isUser ? "user" : "assistant",
+              sender: senderName,
+              msgId: String(msg.id ?? ""),
+            });
+          },
+        }, icon("quote", { size: 13 })),
+      ));
+    }
     return wrap;
   }
 
@@ -706,13 +806,85 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     if (messages.length === 0) {
       flow.appendChild(buildEmptyConversation(cid));
     } else {
-      for (const msg of messages) {
-        for (const piece of splitSegmentedMessage(msg)) flow.appendChild(buildMessage(piece));
+      /** @type {{role: string, ts: string}|null} 上一源消息的 {role, ts}（分组判定） */
+      let prevMeta = null;
+      let index = 0;
+      while (index < messages.length) {
+        const msg = messages[index];
+
+        // ── 来源 A（历史行 / 乐观消息带显式 segments）：split 后包 .seg-group ──
+        const pieces = splitSegmentedMessage(msg);
+        if (pieces.length >= 2) {
+          const group = el("div", {
+            class: "seg-group",
+            "data-seg-total": String(pieces.length),
+            "data-role": msg.role === "user" ? "user" : "assistant",
+          });
+          pieces.forEach((piece, pieceIndex) => {
+            group.appendChild(buildMessage(piece, {
+              grouped: pieceIndex > 0,
+              segItem: true,
+            }));
+          });
+          flow.appendChild(group);
+          prevMeta = { role: msg.role, ts: msg.ts };
+          index += 1;
+          continue;
+        }
+
+        // ── 来源 B（流式终态 / 临时段气泡 segmentTotal>=2 且无 segments）：连续合并 ──
+        const segTotal = Number.isInteger(msg?.segmentTotal) && msg.segmentTotal >= 2 ? msg.segmentTotal : 0;
+        const segSource = segTotal ? segmentSourceKey(msg) : "";
+        if (segTotal && segSource && Number.isInteger(msg.segmentIndex)) {
+          const run = [msg];
+          let next = index + 1;
+          while (next < messages.length) {
+            const candidate = messages[next];
+            if (!candidate || candidate.role !== msg.role) break;
+            if (candidate.streaming || candidate.pendingPoll || candidate.queued) break;
+            if (Number(candidate.segmentTotal) !== segTotal) break;
+            if (!Number.isInteger(candidate.segmentIndex)) break;
+            if (candidate.segmentIndex !== run[run.length - 1].segmentIndex + 1) break;
+            if (segmentSourceKey(candidate) !== segSource) break;
+            if (String(candidate.ts ?? "") !== String(msg.ts ?? "")) break;
+            run.push(candidate);
+            next += 1;
+          }
+          if (run.length >= 2 && run[0].segmentIndex === 1) {
+            const group = el("div", {
+              class: "seg-group",
+              "data-seg-total": String(segTotal),
+              "data-role": msg.role === "user" ? "user" : "assistant",
+            });
+            run.forEach((piece, pieceIndex) => {
+              group.appendChild(buildMessage(piece, {
+                grouped: pieceIndex > 0,
+                segItem: true,
+              }));
+            });
+            flow.appendChild(group);
+            prevMeta = { role: msg.role, ts: msg.ts };
+            index = next;
+            continue;
+          }
+          // 异常态（缺前后连续段）：仍按 seg-item 渲染（SEG 微标不丢）但不包 seg-group
+          const grouped = canGroupWith(prevMeta, msg);
+          flow.appendChild(buildMessage(msg, { grouped, segItem: true }));
+          prevMeta = { role: msg.role, ts: msg.ts };
+          index += 1;
+          continue;
+        }
+
+        // ── 普通消息（连续分组：同角色相邻 <5min） ──
+        const grouped = canGroupWith(prevMeta, msg);
+        flow.appendChild(buildMessage(msg, { grouped }));
+        prevMeta = { role: msg.role, ts: msg.ts };
+        index += 1;
       }
     }
 
     if (switched) {
-      // 会话切换：200ms 淡入 + 8px 上移（纯 CSS 动画）
+      // 会话切换：200ms 淡入 + 8px 上移（纯 CSS 动画；不给 .msg 挂入场动画）
       flow.classList.remove("switch-enter");
       void flow.offsetWidth; // 重置动画
       flow.classList.add("switch-enter");
@@ -751,6 +923,14 @@ export function createMessageFlow({ scrollEl, store, api, transport, t, onPinned
     );
     // 来源脚注与正文同帧同步（refs 只随 text_delta 进入正文，无需独立节流）
     syncSourcesFooter(refs.sourcesHolder, refs.msgId, refs.latestText, refs.refCtx.refs);
+    // 流式期间宽卡豁免随内容增量重估（长文 / 代码块 / 表格 / 块级公式）
+    const mainEl = refs.mdHost.closest(".msg-main");
+    if (mainEl) {
+      const wide = mainEl.getAttribute("data-wide-base") === "1"
+        || String(refs.latestText ?? "").length > 360
+        || Boolean(refs.mdHost.querySelector(".md-code, .md-table, .math-block"));
+      mainEl.classList.toggle("msg-wide", wide);
+    }
     if (pinned) scrollToBottom();
   }
 

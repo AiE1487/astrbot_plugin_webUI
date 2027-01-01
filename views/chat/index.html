@@ -11,12 +11,14 @@
   <!-- 静态资源一律普通相对路径：宿主经带 token 的 content_path 鉴权
        （skill references/06；不要硬编码内容 URL 或自行拼 asset_token）。
        不引用参考站素材/字体文件（R5）；所有文案运行时经 t() 读取 i18n。 -->
-  <!-- 本地 KaTeX 样式先于 tokens.css 加载，插件样式可覆盖默认外观细节 -->
+  <!-- 本地 KaTeX 样式先于 tokens.css 加载，插件样式可覆盖默认外观细节；
+       social.css 最后加载（社交改版新增组件样式，覆盖旧组件规则）。 -->
   <link rel="stylesheet" href="./vendor/katex/katex.min.css">
   <link rel="stylesheet" href="./css/tokens.css">
   <link rel="stylesheet" href="./css/layout.css">
   <link rel="stylesheet" href="./css/chat.css">
   <link rel="stylesheet" href="./css/components.css">
+  <link rel="stylesheet" href="./css/social.css">
   <link rel="stylesheet" href="./css/math.css">
   <!-- 本地 KaTeX + mhchem：同步经典脚本，保证在 deferred module script 前执行完毕
        （mhchem 必须在 katex 之后加载才能注册 \ce / \pu 化学宏）。 -->
@@ -24,10 +26,11 @@
   <script src="./vendor/katex/mhchem.min.js"></script>
 </head>
 <body>
-  <!-- 加载屏（临床纸面）：暖纸底 + 居中 logo + 通长 1px 墨框进度条（墨色填充 + 小橙端点）
-       + 左下版本号 + 中下 LOADING - XX%（等宽）+ 右下 astrbot_plugin_webui // vX.Y.Z；
-       数据就绪后淡出（app.js 控制）。 -->
-  <div id="loading-screen">
+  <!-- 加载屏（朴素进度条）：暖纸底 + 静态居中 logo（不旋转）+ 小状态印章
+       + 通长 1px 墨框进度条（墨色填充 + 小橙端点，role=progressbar）+ 等宽
+       LOADING - XX% + 跳过按钮 + 左下/右下版本角标；文案由 app.js 经 t() 填充，
+       数据就绪后淡出（app.js 控制，最短 300ms / 硬上限 1200ms）。 -->
+  <div id="loading-screen" aria-busy="true">
     <div class="ls-logo">
       <!-- 内联 logo（与 assets/logo.svg 同形）：<img> 外链 SVG 是独立文档，页面的
            @font-face 不会生效，内联后 Barlow Condensed / JetBrains Mono 才能真实渲染 -->
@@ -41,28 +44,34 @@
         <text x="208" y="38" font-family="'Barlow Condensed', 'Arial Narrow', sans-serif" font-size="28" font-weight="800" letter-spacing="3" fill="#111111">CONSOLE</text>
         <text x="74" y="54" font-family="'JetBrains Mono', Consolas, monospace" font-size="9" letter-spacing="3" fill="#5C5B56">ASTRBOT PLUGIN VIEW</text>
       </svg>
-      <span class="ls-sub">PLUGIN VIEW</span>
+      <span class="ls-sub"></span>
+      <span class="ls-stamp"></span>
     </div>
-    <div class="ls-bar"><div class="ls-bar-fill" style="width:0%"></div></div>
-    <div class="ls-status">LOADING - 0% ......</div>
+    <div class="ls-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="loading">
+      <div class="ls-bar-fill" style="width:0%"></div>
+    </div>
+    <div class="ls-status" aria-live="polite">LOADING - 0% ......</div>
+    <button class="ls-skip" type="button" data-testid="loading-skip"></button>
     <div class="ls-corner ls-left"></div>
     <div class="ls-corner ls-right"></div>
   </div>
 
-  <!-- 应用外壳（§6.2 三栏：顶栏 56 / 侧栏 280 / 消息流 max-860 / 右轨 64 / 输入区）。
-       各区域内容由 app.js 装配；文案一律 t()（零硬编码）。 -->
+  <!-- 应用外壳（网格区域：sidebar | topbar + main + composer | profile）。
+       各区域内容由 app.js 装配；文案一律 t()（零硬编码）。
+       资料抽屉 #profile-drawer 桌面端挤占右列、窄屏为覆盖滑出。 -->
   <div id="app">
-    <header id="topbar"></header>
-    <aside id="sidebar"></aside>
+    <aside id="sidebar" aria-label="conversations"></aside>
     <!-- 手机端抽屉遮罩（W3）：仅窄视口且抽屉展开时显示，点击收起（app.js 绑定） -->
     <div id="sidebar-backdrop" aria-hidden="true"></div>
+    <header id="topbar"></header>
     <main id="chat-column">
       <div id="banner-slot" aria-live="polite"></div>
       <div id="chat-scroll"></div>
       <!-- 图标与 aria-label 由 app.js 装配（icons.js arrowDown + t('composer.scrollBottom')） -->
       <button id="jump-bottom" type="button"></button>
     </main>
-    <aside id="right-rail"></aside>
+    <aside id="profile-drawer" class="profile-drawer" data-testid="profile-drawer" aria-hidden="true"></aside>
+    <div id="profile-backdrop" aria-hidden="true"></div>
     <footer id="composer"></footer>
   </div>
 

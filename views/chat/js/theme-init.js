@@ -4,8 +4,9 @@
  * 背景：app.js 的 applyThemeMode 需等待 initTransport（bridge/网络探测）与 store
  * 创建后才运行，期间 <html> 无 data-theme，加载屏按 :root 浅色底先画一帧白屏。
  * 这里同步读取本会话缓存的 uiSettings.themeMode（兜底 localStorage 镜像）并立即写
- * data-theme 与 color-scheme；auto 模式按 URL ?theme= → 系统偏好解析。boot 后
- * applyThemeMode 仍按宿主上下文与远端 uiSettings 校正。
+ * data-theme 与 color-scheme；breach 直接落 data-theme="breach"（color-scheme=dark），
+ * auto 模式按 URL ?theme= → 系统偏好解析。boot 后 applyThemeMode 仍按宿主上下文与
+ * 远端 uiSettings 校正。
  */
 (function () {
   try {
@@ -24,7 +25,7 @@
       } catch (e) { /* 忽略 */ }
     }
 
-    if (mode !== "light" && mode !== "dark" && mode !== "auto") mode = "light";
+    if (mode !== "light" && mode !== "dark" && mode !== "auto" && mode !== "breach") mode = "light";
     var theme = mode;
     if (mode === "auto") {
       var fromUrl = "";
@@ -39,11 +40,12 @@
           : "light";
       }
     }
+    var scheme = theme === "light" ? "light" : "dark";
 
     var root = document.documentElement;
     root.dataset.theme = theme;
-    root.style.colorScheme = theme;
+    root.style.colorScheme = scheme;
     var meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) meta.setAttribute("content", theme);
+    if (meta) meta.setAttribute("content", scheme);
   } catch (e) { /* 预置失败时回退默认浅色，由 app.js 后续校正 */ }
 })();

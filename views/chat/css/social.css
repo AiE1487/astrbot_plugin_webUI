@@ -1,0 +1,244 @@
+/**
+ * social.css — 社交外壳顶栏（会话头 + 状态微字 + 操作方钮）与黑化档案入场切片。
+ * 网格与外壳区域在 layout.css；侧栏/抽屉/弹窗组件在 components.css；
+ * 消息分边与 SEG 连接视觉在 chat.css。本文件最后加载（位于 components.css 之后）。
+ */
+
+/* ══ 顶栏内容（会话头） ═════════════════════════════════ */
+
+#topbar .tb-convo {
+  min-width: 0;
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+#topbar .tb-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 36vw;
+}
+
+#topbar .tb-persona {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1.4;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 36vw;
+}
+
+#topbar .tb-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-left: 4px;
+}
+
+#topbar .tb-typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  color: var(--text-highlight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#topbar .tb-typing::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--accent-signal);
+  animation: conn-pulse 1.1s ease-in-out infinite;
+}
+
+#topbar .topbar-spacer {
+  flex: 1;
+}
+
+#topbar .topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+/* 方钮（零圆角细框；悬停反白） */
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-border);
+  border-radius: 0;
+  background: var(--bg-bubble);
+  color: var(--text-primary);
+  transition:
+    background-color var(--t-fast) var(--ease-snap),
+    border-color var(--t-fast) var(--ease-snap),
+    color var(--t-fast) var(--ease-snap);
+}
+
+.icon-btn:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-contrast);
+}
+
+.icon-btn:disabled {
+  background: transparent;
+  color: var(--text-disabled);
+  border-color: var(--line-border);
+}
+
+/* 连接状态芯片（小圆点 ≤7px 允许 50%） */
+.conn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line-border);
+  border-radius: 0;
+  background: var(--bg-bubble);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-caption);
+  white-space: nowrap;
+}
+
+.conn-chip .conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+}
+
+.conn-chip.is-reconnecting .conn-dot {
+  background: var(--accent-signal);
+  animation: conn-pulse 1.1s ease-in-out infinite;
+}
+
+.conn-chip.is-offline .conn-dot {
+  background: var(--error);
+}
+
+@keyframes conn-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+/* 语言切换（仅 standalone 出现） */
+.locale-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line-border);
+  border-radius: 0;
+  background: var(--bg-bubble);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.14em;
+  color: var(--text-caption);
+  transition:
+    background-color var(--t-fast) var(--ease-snap),
+    border-color var(--t-fast) var(--ease-snap),
+    color var(--t-fast) var(--ease-snap);
+}
+
+.locale-btn:hover {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-contrast);
+}
+
+/* 顶栏主题钮的图标（三态循环：浅色 → 深色仪器 → 黑化档案） */
+#topbar .theme-btn {
+  color: var(--text-primary);
+}
+
+/* ══ 黑化档案入场：一次性 ≤260ms 局部位移切片（reduced-motion 由 layout.css 关闭） ══ */
+
+#app.breach-enter #topbar {
+  animation: breach-slice 260ms steps(2, end) 1;
+}
+
+#app.breach-enter #chat-column > #chat-scroll {
+  animation: breach-slice 260ms steps(2, end) 1;
+}
+
+@keyframes breach-slice {
+  0% {
+    clip-path: inset(0);
+    transform: translateX(0);
+  }
+  35% {
+    clip-path: inset(0 0 8% 0);
+    transform: translateX(-2px);
+  }
+  65% {
+    clip-path: inset(6% 0 0 0);
+    transform: translateX(2px);
+  }
+  100% {
+    clip-path: inset(0);
+    transform: translateX(0);
+  }
+}
+
+/* ══ 窄屏顶栏 ═══════════════════════════════════════════ */
+
+@media (max-width: 900px) {
+  #topbar {
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  #topbar .tb-title,
+  #topbar .tb-persona {
+    max-width: 44vw;
+  }
+
+  #topbar .topbar-actions {
+    gap: 4px;
+  }
+}
+
+@media (max-width: 600px) {
+  #topbar .tb-persona {
+    display: none;
+  }
+
+  #topbar .tb-title {
+    max-width: 34vw;
+  }
+
+  #topbar .conn-chip {
+    display: none !important;
+  }
+
+  #topbar .icon-btn {
+    width: 30px;
+    height: 30px;
+  }
+}

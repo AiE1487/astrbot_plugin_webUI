@@ -148,8 +148,9 @@ async def list_archives(data_dir: Path) -> list[dict]:
     """扫描归档目录产出 legacy 会话项（conversations 列表 legacy 追加项数据源）。
 
     Returns:
-        ``[{cid, updated_at, first_user_text}]``（updated_at 为文档 ISO 时间；
-        first_user_text 取首条用户消息文本，供标题派生；空目录返回 []）。
+        ``[{cid, updated_at, first_user_text, last_text}]``（updated_at 为文档
+        ISO 时间；first_user_text 取首条用户消息文本，供标题派生；last_text
+        取最后一条非空可见文本（user/assistant），供会话摘要派生；空目录返回 []）。
     """
     root = ui_store_path(data_dir)
 
@@ -161,16 +162,25 @@ async def list_archives(data_dir: Path) -> list[dict]:
             doc = _read_doc(path)
             if doc is None or not doc.get("cid"):
                 continue
+            messages = doc.get("messages") or []
             first_user_text = ""
-            for message in doc.get("messages") or []:
+            for message in messages:
                 if isinstance(message, dict) and message.get("role") == "user":
                     first_user_text = str(message.get("text") or "")
                     break
+            last_text = ""
+            for message in reversed(messages):
+                if isinstance(message, dict) and message.get("role") in ("user", "assistant"):
+                    text = str(message.get("text") or "")
+                    if text.strip():
+                        last_text = text
+                        break
             items.append(
                 {
                     "cid": str(doc["cid"]),
                     "updated_at": doc.get("updated_at") or "",
                     "first_user_text": first_user_text,
+                    "last_text": last_text,
                 }
             )
         return items
@@ -359,3 +369,181 @@ async def clear_avatar(data_dir: Path, key: str) -> None:
             logger.warning(f"[uistore] 删除头像失败 {path}: {exc}")
 
     await asyncio.to_thread(_unlink)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 会话摘要与阅读游标索引（social-ui-spec §6）
+#
+# - 索引 JSON：``<data_dir>/conversation_index.json``，按 cid 存
+#   ``{last_excerpt, last_message_at, last_read_at}``（独立于宿主管道注入与
+#   平台历史结构，不污染宿主数据）；
+# - ``last_excerpt`` = 最后一条用户/bot 可见文本，折叠连续空白后取前
+#   ``EXCERPT_MAX_LEN``（80）字；空文本不清空既有摘要；
+# - ``last_read_at`` = 该会话最后阅读游标（ISO8601）；缺失/空串由 conversation
+#   层回退为「已读到当前最后一条」的基线，避免旧数据初次被误标大量未读；
+# - 原子写（tmp + os.replace + Windows 重试），读-改-写全程持锁；
+#   读取侧对缺失/损坏 JSON 一律兜底空表（不抛错、不清盘）。
+
+CONVERSATION_INDEX_FILE_NAME = "conversation_index.json"
+CONVERSATION_INDEX_VERSION = 1
+EXCERPT_MAX_LEN = 80
+
+# 索引读-改-写串行化锁（同 attachment_service._INDEX_LOCK 模式）
+_INDEX_LOCK = asyncio.Lock()
+
+
+def conversation_index_file(data_dir: Path) -> Path:
+    """返回会话摘要/阅读游标索引路径：``<data_dir>/conversation_index.json``。"""
+    return Path(data_dir) / CONVERSATION_INDEX_FILE_NAME
+
+
+def normalize_excerpt(text: str, max_len: int = EXCERPT_MAX_LEN) -> str:
+    """会话摘要规范化：折叠连续空白（含换行/制表）并截断到前 ``max_len`` 字。"""
+    collapsed = " ".join(str(text or "").split())
+    return collapsed[: max(0, int(max_len))]
+
+
+def _validate_cid(cid: str) -> str:
+    """索引侧 cid 防御校验（空/路径分隔符/.. 抛 ValueError，防路径穿越）。"""
+    cid = str(cid or "")
+    if not cid or "/" in cid or "\\" in cid or cid in (".", ".."):
+        raise ValueError(f"非法会话 id: {cid!r}")
+    return cid
+
+
+def _read_index_entries_sync(path: Path) -> dict:
+    """同步读索引条目表；不存在/损坏/结构不符返回 {}（保留原文件不清盘）。"""
+    try:
+        raw = _retry_file_io(lambda: path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        from astrbot.api import logger
+
+        logger.warning(f"[uistore] 读取会话索引失败（按空索引继续）{path}: {exc}")
+        return {}
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        from astrbot.api import logger
+
+        logger.warning(f"[uistore] 会话索引 JSON 损坏（保留原文件，按空索引继续）{path}: {exc}")
+        return {}
+    if not isinstance(doc, dict) or not isinstance(doc.get("conversations"), dict):
+        from astrbot.api import logger
+
+        logger.warning(f"[uistore] 会话索引结构不符（按空索引继续）{path}")
+        return {}
+    return {
+        str(cid): dict(entry)
+        for cid, entry in doc["conversations"].items()
+        if isinstance(entry, dict)
+    }
+
+
+def _write_index_entries_sync(path: Path, entries: dict) -> None:
+    """同步原子写索引条目表（tmp + os.replace；失败/残留时清理 tmp）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"version": CONVERSATION_INDEX_VERSION, "conversations": entries}
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        _retry_file_io(
+            lambda: tmp.write_text(
+                json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+        )
+        _retry_file_io(lambda: os.replace(tmp, path))
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+async def load_conversation_index(data_dir: Path) -> dict:
+    """读取会话摘要索引：``{cid: {last_excerpt, last_message_at, last_read_at}}``。
+
+    不存在/损坏/结构不符返回空 dict（不抛错、不清盘）；旧条目缺字段由调用方
+    按缺省兼容处理。
+    """
+    return await asyncio.to_thread(_read_index_entries_sync, conversation_index_file(data_dir))
+
+
+async def update_conversation_excerpt(
+    data_dir: Path, cid: str, text: str, ts: str | None = None,
+    touch_activity: bool = True,
+) -> dict:
+    """更新某会话的最后消息摘要（空白折叠 + 前 80 字截断），返回最新索引条目。
+
+    规范化后为空的文本（纯附件消息）不改写既有摘要、也不新建空条目；
+    既有阅读游标 ``last_read_at`` 原样保留（摘要刷新不影响已读状态）。
+    ``touch_activity``：真实新消息事件（watch 主动消息/生成终态）才推进
+    ``last_message_at``；列表对账等纯摘要补齐传 False——只补摘要、保留（或
+    不创建）既有活动时刻，绝不把会话活动时间伪造成列表读取时刻。
+    """
+    cid = _validate_cid(cid)
+    excerpt = normalize_excerpt(text)
+    stamp = ts or now_iso()
+    async with _INDEX_LOCK:
+        path = conversation_index_file(data_dir)
+        entries = await asyncio.to_thread(_read_index_entries_sync, path)
+        existing = entries.get(cid)
+        if not excerpt and not existing:
+            return {"last_excerpt": "", "last_read_at": ""}
+        entry = dict(existing or {})
+        entry["last_excerpt"] = str(entry.get("last_excerpt") or "")
+        entry.setdefault("last_read_at", "")
+        if excerpt:
+            entry["last_excerpt"] = excerpt
+            if touch_activity:
+                entry["last_message_at"] = stamp
+        entries[cid] = entry
+        await asyncio.to_thread(_write_index_entries_sync, path, entries)
+        return entry
+
+
+async def touch_conversation_activity(
+    data_dir: Path, cid: str, ts: str | None = None
+) -> dict:
+    """推进某会话最后活动时刻 ``last_message_at``（保留既有摘要与阅读游标）。
+
+    用于无可见正文的新消息（纯附件主动消息）——摘要为空也不写空摘要，但
+    会话活动时刻照常前进，刷新后未读派生与列表排序据此生效。返回最新索引条目。
+    """
+    cid = _validate_cid(cid)
+    stamp = ts or now_iso()
+    async with _INDEX_LOCK:
+        path = conversation_index_file(data_dir)
+        entries = await asyncio.to_thread(_read_index_entries_sync, path)
+        entry = dict(entries.get(cid) or {})
+        entry.setdefault("last_excerpt", "")
+        entry.setdefault("last_read_at", "")
+        entry["last_message_at"] = stamp
+        entries[cid] = entry
+        await asyncio.to_thread(_write_index_entries_sync, path, entries)
+        return entry
+
+
+async def mark_conversation_read(data_dir: Path, cid: str, ts: str | None = None) -> dict:
+    """更新某会话阅读游标 ``last_read_at``（保留既有摘要），返回最新索引条目。"""
+    cid = _validate_cid(cid)
+    stamp = ts or now_iso()
+    async with _INDEX_LOCK:
+        path = conversation_index_file(data_dir)
+        entries = await asyncio.to_thread(_read_index_entries_sync, path)
+        entry = dict(entries.get(cid) or {})
+        entry.setdefault("last_excerpt", "")
+        entry["last_read_at"] = stamp
+        entries[cid] = entry
+        await asyncio.to_thread(_write_index_entries_sync, path, entries)
+        return entry
+
+
+async def clear_conversation_index_entry(data_dir: Path, cid: str) -> None:
+    """删除某会话索引条目（会话删除级联清理；条目不存在时安全返回、不建文件）。"""
+    cid = _validate_cid(cid)
+    async with _INDEX_LOCK:
+        path = conversation_index_file(data_dir)
+        entries = await asyncio.to_thread(_read_index_entries_sync, path)
+        if cid not in entries:
+            return
+        entries.pop(cid, None)
+        await asyncio.to_thread(_write_index_entries_sync, path, entries)

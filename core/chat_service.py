@@ -271,6 +271,10 @@ async def _run_generation(
     """
     gen_id = entry["gen_id"]
     emit = _make_emit(entry)
+    refresh_excerpt = True  # 非取消路径在终态后刷新会话摘要（social-ui-spec §6）
+    # 本轮确有新消息落库（注入成功 + 排水正常收尾）→ 摘要未变也推进索引
+    # last_message_at（刷新后未读派生/列表排序的数据源）
+    activity_recorded = False
     try:
         # 拼 parts：文本 plain + 媒体 attachment parts（宿主 build_webchat_message_parts
         # 按 attachment_id 解析；path 供适配器定位文件，落库前由 bridge 剥除）
@@ -292,9 +296,12 @@ async def _run_generation(
             data_dir=data_dir,
             cid_bind=cid,
         )
+        activity_recorded = True
     except asyncio.CancelledError:
         # 仅插件 terminate / 级联删除会取消消费任务（POST stop 不再取消）：
-        # stop 端点已先写终态；此处补终态（幂等）后上抛。
+        # stop 端点已先写终态；此处补终态（幂等）后上抛。会话可能已被删除，
+        # 不再写摘要索引（避免删除后残留索引条目）。
+        refresh_excerpt = False
         _write_terminal(entry, "stopped", {"message": "已手动停止"})
         raise
     except pipeline_bridge.PipelineBridgeError as exc:
@@ -323,6 +330,16 @@ async def _run_generation(
                 "error",
                 {"message": "生成异常终止", "fatal": True, "code": "server_error"},
             )
+        # 终态后刷新会话摘要（读平台历史最后一条可见文本；失败仅告警不阻断收尾）；
+        # 用户输入作兜底文本，历史暂无 bot 行/落库失败时摘要至少反映本轮提问
+        if refresh_excerpt:
+            try:
+                await conversation_service.refresh_conversation_excerpt(
+                    plugin.context, data_dir, cid, fallback_text=text,
+                    touch_activity=activity_recorded,
+                )
+            except Exception as exc:  # noqa: BLE001 —— 摘要刷新失败不影响终态
+                logger.warning(f"[webui] 会话摘要刷新失败（忽略）cid={cid}: {exc}")
 
 
 async def abort_generation(gen_id: str, wait: bool = False) -> bool:
