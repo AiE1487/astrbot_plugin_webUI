@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="astrbot_plugin_webui logo">
+  <!-- 深色仪器方标：纸白描边/字形 + 信号橙小方块（替代整体 filter 反相，避免底色块变白与橙色偏色） -->
+  <polygon points="32,4 56,17.5 56,46.5 32,60 8,46.5 8,17.5" fill="rgba(242,242,238,0.08)" stroke="#F2F2EE" stroke-width="2.5"/>
+  <path d="M21 25.5 28.5 32 21 38.5" fill="none" stroke="#F2F2EE" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter"/>
+  <rect x="32" y="36.6" width="12" height="3" fill="#F2F2EE"/>
+  <rect x="45" y="10" width="6" height="6" fill="#EA6B1F"/>
+</svg>

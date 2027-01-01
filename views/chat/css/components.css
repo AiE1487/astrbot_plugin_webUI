@@ -1444,10 +1444,6 @@
   width: 88px;
 }
 
-html[data-theme="dark"] .login-card .lc-logo img {
-  filter: invert(1) hue-rotate(180deg);
-}
-
 .login-card .lc-title {
   text-align: center;
   font-family: var(--font-display);

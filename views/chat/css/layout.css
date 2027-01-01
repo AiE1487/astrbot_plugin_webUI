@@ -81,11 +81,19 @@
   padding: 2px;
 }
 
-/* 深色主题下墨色 SVG 资产反相保形（墨→纸白，橙相位不变；加载屏 logo 已内联为 svg） */
-html[data-theme="dark"] #topbar .brand img,
-html[data-theme="dark"] #loading-screen .ls-logo img,
-html[data-theme="dark"] #loading-screen .ls-logo svg {
-  filter: invert(1) hue-rotate(180deg);
+/* 深色主题 logo：<img> 由 app.js 换用 logo-mark-dark.svg（不用 filter 整体反相，
+   否则会把 img 的深底 --bg-card 反成白块并使信号橙偏色）；内联加载屏 SVG 直接改墨/字色 */
+html[data-theme="dark"] #loading-screen .ls-logo svg polygon {
+  fill: rgba(242, 242, 238, 0.08);
+}
+html[data-theme="dark"] #loading-screen .ls-logo svg [stroke="#111111"] {
+  stroke: #F2F2EE;
+}
+html[data-theme="dark"] #loading-screen .ls-logo svg [fill="#111111"] {
+  fill: #F2F2EE;
+}
+html[data-theme="dark"] #loading-screen .ls-logo svg text[fill="#5C5B56"] {
+  fill: #B9B8B2;
 }
 
 #topbar .brand .brand-name {

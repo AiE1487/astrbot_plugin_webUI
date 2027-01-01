@@ -3,8 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- 主题底色：默认浅色纸面；app.js applyThemeMode 按 themeMode 统一写 data-theme 与 color-scheme -->
+  <!-- 主题底色：theme-init.js 首屏预置 data-theme/color-scheme（防加载屏白闪），
+       之后由 app.js applyThemeMode 统一按 themeMode 维护 -->
   <meta name="color-scheme" content="light">
+  <script src="./js/theme-init.js"></script>
   <title>对话 · astrbot_plugin_webui</title>
   <!-- 静态资源一律普通相对路径：宿主经带 token 的 content_path 鉴权
        （skill references/06；不要硬编码内容 URL 或自行拼 asset_token）。

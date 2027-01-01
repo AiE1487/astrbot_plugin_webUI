@@ -140,12 +140,28 @@ async function boot() {
     themeBtn.replaceChildren(icon(resolvedTheme === "dark" ? "sun" : "moon", { size: 15 }));
   }
 
+  const logoMarkSrc = () => (resolvedTheme === "dark" ? "./assets/logo-mark-dark.svg" : "./assets/logo-mark.svg");
+
+  function syncLogoMarks() {
+    const next = logoMarkSrc();
+    document.querySelectorAll("img[data-logo-mark]").forEach((node) => {
+      if (node.getAttribute("src") !== next) node.setAttribute("src", next);
+    });
+  }
+
   function applyThemeMode() {
     const mode = normalizeThemeMode(store.state.uiSettings?.themeMode);
     resolvedTheme = mode === "auto" ? resolveAutoTheme() : mode;
     docRoot.dataset.theme = resolvedTheme;
     docRoot.style.colorScheme = resolvedTheme;
+    // 镜像主题模式到 localStorage，供新标签/新 iframe 首屏 theme-init.js 同步读取
+    try {
+      window.localStorage.setItem("webui.themeMode", mode);
+    } catch {
+      /* 存储不可用忽略 */
+    }
     syncThemeButton();
+    syncLogoMarks();
   }
 
   // 尽早应用一次本地缓存主题（避免首屏先深后浅闪屏）
@@ -157,7 +173,7 @@ async function boot() {
   const brandSub = el("span", { class: "brand-sub", text: t("brand.sub", "ASTRBOT // PLUGIN VIEW") });
   const brand = el("div", { class: "brand" },
     (() => {
-      const img = el("img", { src: "./assets/logo-mark.svg", alt: "", style: { width: "28px", height: "28px" } });
+      const img = el("img", { "data-logo-mark": "1", src: logoMarkSrc(), alt: "", style: { width: "28px", height: "28px" } });
       return img;
     })(),
     el("div", { style: { display: "flex", flexDirection: "column", lineHeight: "1.1" } },
@@ -423,7 +439,7 @@ async function boot() {
     );
     const card = el("div", { class: "login-card" },
       el("div", { class: "lc-logo" },
-        el("img", { src: "./assets/logo-mark.svg", alt: "" }),
+        el("img", { "data-logo-mark": "1", src: logoMarkSrc(), alt: "" }),
         el("div", { class: "lc-title", text: t("login.title", "独立端口访问") }),
       ),
       el("div", { class: "lc-hint", text: t("login.hint", "已配置访问授权码") }),
