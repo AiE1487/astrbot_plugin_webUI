@@ -1,7 +1,7 @@
 /**
  * sidebar.js — 左侧会话列表列（社交改版）：
- * 品牌块 + 当前人格下拉 + 会话 N / 一键新建 + 搜索过滤 + 纸面会话卡（统一 AI 头像 /
- * 标题 / 单行摘要 / 时间 / 未读数字印章 / 生成中小橙点）+ 左槽导轨与青柠滑块。
+ * 品牌块 + 当前人格下拉 + 会话 N / 一键新建 + 搜索过滤 + 纸面会话卡（
+ * 标题 / 单行摘要 / 时间 / 未读数字印章 / 生成中小橙点，不带头像）+ 左槽导轨与青柠滑块。
  *
  * 删除入口在右侧资料抽屉（走 confirmDialog），侧栏卡不再带删除按钮；
  * 窄屏（<=900px）选中会话后自动收起抽屉。
@@ -9,7 +9,6 @@
 
 import { el, icon } from "../icons.js";
 import { toast } from "./panels.js";
-import { buildAvatar } from "./avatar.js";
 
 /** 手机端竖屏（抽屉模式，W3）：选中会话/人格后自动收起抽屉。 */
 function collapseDrawerOnMobile(store) {
@@ -217,13 +216,12 @@ export function createSidebar({ root, store, t, version }) {
   }
 
   /**
-   * 会话卡（纸面小卡：统一 AI 头像 + 标题 + 摘要 + 时间/未读/生成中）。
+   * 会话卡（纸面小卡：标题 + 摘要 + 时间/未读/生成中；按需求不带头像）。
    * @param {any} convo
    * @param {boolean} active
    * @param {boolean} pinned
-   * @param {Record<string, any>} settings
    */
-  function buildConvoCard(convo, active, pinned, settings) {
+  function buildConvoCard(convo, active, pinned) {
     const busy = Boolean(convo.busy) || Boolean(store.streamForCid(convo.cid));
     const legacy = Boolean(convo.legacy);
     const personaName = store.personaOf(convo.persona_id)?.name ?? convo.persona_id ?? "";
@@ -251,7 +249,6 @@ export function createSidebar({ root, store, t, version }) {
         collapseDrawerOnMobile(store);
       },
     },
-      el("span", { class: "ci-avatar" }, buildAvatar("assistant", settings)),
       el("span", { class: "ci-main" },
         el("span", { class: "ci-title", text: title, title }),
         legacy ? el("span", { class: "badge is-legacy", text: t("convo.legacyBadge", "旧版") }) : null,
@@ -298,7 +295,7 @@ export function createSidebar({ root, store, t, version }) {
     }
     const pinnedSet = new Set(Array.isArray(settings.pinnedCids) ? settings.pinnedCids : []);
     convoList.replaceChildren(...visible.map((convo) => (
-      buildConvoCard(convo, convo.cid === currentCid, pinnedSet.has(convo.cid), settings)
+      buildConvoCard(convo, convo.cid === currentCid, pinnedSet.has(convo.cid))
     )));
     scheduleRailSync();
   }

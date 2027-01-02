@@ -287,11 +287,11 @@
   pointer-events: none;
 }
 
-/* 会话纸面小卡：18px 留白由 list-wrap 提供，1px 细框，激活墨色边 */
+/* 会话纸面小卡：18px 留白由 list-wrap 提供，1px 细框，激活墨色边（卡面不带头像） */
 .convo-item {
   width: 100%;
   display: grid;
-  grid-template-columns: 42px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   column-gap: 10px;
   align-items: center;
   padding: 10px 11px;
@@ -318,26 +318,6 @@
 
 .convo-item.is-legacy {
   border-style: dashed;
-}
-
-.convo-item .ci-avatar {
-  width: 42px;
-  height: 42px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--ice-plate);
-  border: 1px solid var(--line-border);
-  overflow: hidden;
-  color: var(--ink);
-}
-
-.convo-item .ci-avatar .msg-avatar {
-  width: 42px;
-  height: 42px;
-  border: 0;
-  background: transparent;
 }
 
 .convo-item .ci-main {

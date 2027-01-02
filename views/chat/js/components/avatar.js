@@ -1,12 +1,12 @@
 /**
- * avatar.js — 全局统一头像构建器（侧栏会话卡 / 消息气泡 / 资料抽屉共用）。
+ * avatar.js — 全局统一头像构建器（消息气泡 / 资料抽屉共用；侧栏会话卡不带头像）。
  *
  * 设计约定：
  * - AI 在所有会话与资料卡里共用全局 avatarAssistant（未上传时统一几何徽标
  *   assistantMark），绝不按人格逐个换头像；用户使用全局 avatarUser（未上传用
  *   user 图标兜底）。
- * - 不接收尺寸/变体参数：尺寸只由外层容器 CSS（.msg-avatar-slot / .ci-avatar /
- *   .pd-avatar-block 下的 .msg-avatar）控制，保证三处 outerHTML 完全一致。
+ * - 不接收尺寸/变体参数：尺寸只由外层容器 CSS（.msg-avatar-slot /
+ *   .pd-avatar-block 下的 .msg-avatar）控制，保证两处 outerHTML 完全一致。
  */
 
 import { el, icon } from "../icons.js";

@@ -1505,15 +1505,32 @@ html[data-theme="breach"] .empty-state .es-decoration {
   color: var(--ink-contrast);
 }
 
-/* ── 小型加载圈（方形旋转，零圆角） ───────────────────── */
+/* ── 小型加载框（方框固定不动，内部墨色指针线绕中心旋转，零圆角） ── */
 .spinner {
+  position: relative;
+  display: inline-block;
   width: 14px;
   height: 14px;
   border-radius: 0;
-  border: 2px solid var(--line-border);
-  border-top-color: var(--ink);
-  animation: spin 0.8s linear infinite;
+  border: 1px solid var(--line-strong);
   flex: none;
+}
+
+/* 指针线：伪元素铺满边框内区域，渐变只在其正中画一条 2px 墨色横线；
+   旋转整个伪元素即得到绕方框中心转动的线，线长恒等于内框边长。 */
+.spinner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to bottom,
+    transparent calc(50% - 1px),
+    var(--ink) calc(50% - 1px),
+    var(--ink) calc(50% + 1px),
+    transparent calc(50% + 1px)
+  );
+  transform-origin: 50% 50%;
+  animation: spin 0.8s linear infinite;
 }
 
 @keyframes spin {
